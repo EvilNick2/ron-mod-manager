@@ -15,7 +15,7 @@
     "OP_BUDGET": "900000",
     "R2_ACCOUNT_ID": "c87261db825e26bcb5ecc42cabb44402",
     "R2_BUCKET_NAME": "ron-packs",
-    "EXTRA_BUCKET_LABEL": "Orpheus downloads"
+    "EXTRA_BUCKET_LABEL": "Downloads"
   },
   "d1_databases": [
     {
