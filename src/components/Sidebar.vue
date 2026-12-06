@@ -66,13 +66,13 @@ async function applyPreset(name: string) {
 
 async function exportPreset(name: string) {
   try {
-    await invoke("export_preset", { presetName: name });
+    const savePath: string | null = await invoke("pick_export_path", { fileName: name });
+    if (!savePath) return;
+    await invoke("export_preset", { presetName: name, savePath });
     await showAlert(`Successfully exported preset: ${name}`);
   } catch (e: any) {
-    if (e !== "Export cancelled") {
-      console.error("Failed to export preset:", e);
-      await showAlert("Failed to export preset: " + e);
-    }
+    console.error("Failed to export preset:", e);
+    await showAlert("Failed to export preset: " + e);
   }
 }
 
@@ -107,13 +107,15 @@ async function exportPack(pack: PackManifest) {
   const version = await showPrompt("Version for this export:", pack.version ?? "");
   if (version === null) return;
   try {
-    await invoke("export_preset", { presetName: `pack:${pack.pack_id}`, version: version.trim() || undefined });
+    const versionNumber = version.trim();
+    const fileName = versionNumber ? `${pack.name} ${versionNumber}` : pack.name;
+    const savePath: string | null = await invoke("pick_export_path", { fileName });
+    if (!savePath) return;
+    await invoke("export_preset", { presetName: `pack:${pack.pack_id}`, version: versionNumber || undefined, savePath });
     await showAlert(`Successfully exported modpack: ${pack.name}`);
   } catch (e: any) {
-    if (e !== "Export cancelled") {
-      console.error("Failed to export pack:", e);
-      await showAlert("Failed to export pack: " + e);
-    }
+    console.error("Failed to export pack:", e);
+    await showAlert("Failed to export pack: " + e);
   }
 }
 

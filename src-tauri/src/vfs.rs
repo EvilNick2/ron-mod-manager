@@ -1323,25 +1323,23 @@ fn export_plan(
 }
 
 #[tauri::command]
-pub async fn export_preset(app_handle: tauri::AppHandle, preset_name: String, version: Option<String>) -> Result<(), String> {
-    let config = crate::config::load_config(app_handle.clone())?;
-    let mods_dir = get_mods_dir(&app_handle)?;
-    let (preset_json, folders) = export_plan(&mods_dir, &config.presets, &preset_name, version)?;
-    let file_name = preset_json["name"].as_str().unwrap_or("preset").to_string();
-
+pub async fn pick_export_path(file_name: String) -> Result<Option<String>, String> {
     let result = rfd::AsyncFileDialog::new()
         .set_title("Export Preset Zip Archive")
         .add_filter("zip", &["zip"])
         .set_file_name(&format!("{}.zip", file_name))
         .save_file()
         .await;
-        
-    let save_path = match result {
-        Some(f) => f.path().to_path_buf(),
-        None => return Err("Export cancelled".to_string()),
-    };
 
-    write_pack_zip(&save_path, &preset_json, &folders)
+    Ok(result.map(|f| f.path().to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn export_preset(app_handle: tauri::AppHandle, preset_name: String, version: Option<String>, save_path: String) -> Result<(), String> {
+    let config = crate::config::load_config(app_handle.clone())?;
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let (preset_json, folders) = export_plan(&mods_dir, &config.presets, &preset_name, version)?;
+    write_pack_zip(Path::new(&save_path), &preset_json, &folders)
 }
 
 #[tauri::command]

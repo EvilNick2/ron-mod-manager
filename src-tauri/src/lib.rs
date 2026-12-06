@@ -115,6 +115,7 @@ pub fn run() {
             vfs::fork_pack,
             vfs::create_pack,
             vfs::get_pack_size,
+            vfs::pick_export_path,
             vfs::export_preset,
             vfs::pick_preset_archive,
             vfs::inspect_preset_archive,
