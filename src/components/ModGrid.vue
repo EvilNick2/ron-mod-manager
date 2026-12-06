@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { sectionMods, LOOSE_ID, type Section } from "../modSections";
+import { fileLabel } from "../modFiles";
 import {
   applyPack, refreshMods as rescanMods, publishPack, copyInviteLink, progressLine, checkPackUpdates, updatePack,
   updateStatusLine, isLinked, canPublish
@@ -507,6 +508,7 @@ async function refreshModsFromButton() {
             <div class="mod-info">
               <div v-if="store.currentMode === 'Installed' && enabledInTitle(mod, section)" class="enabled-in">Enabled in {{ enabledInTitle(mod, section) }}</div>
               <h3>{{ mod.name }}</h3>
+              <div v-if="store.currentMode === 'Installed' && fileLabel(mod)" class="mod-file">{{ fileLabel(mod) }}</div>
             </div>
             <button v-if="!mod.is_online && !(mod.pack && isLinked(mod.pack.pack_id))" class="delete-mod" @click.stop="removeMod(mod)" title="Remove Mod Completely">
               <X :size="16" color="#ffffff" />
@@ -851,6 +853,13 @@ async function refreshModsFromButton() {
   right: 0;
   padding: 1.5rem 1rem 1rem;
   background: linear-gradient(to top, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.6) 60%, transparent 100%);
+}
+
+.mod-file {
+  margin-top: 0.2rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  text-shadow: 0 1px 2px rgba(0,0,0,0.9);
 }
 
 .mod-info h4 {

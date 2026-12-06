@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { refreshMods, isLinked } from "../packActions";
+import { categoryNote, copyLabel, fileLabel } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
 import { ref, computed } from "vue";
@@ -111,7 +112,7 @@ async function addToPack(event: Event) {
   const pack = store.packs.find((p) => p.pack_id === packId);
   const existing = store.mods.find((m: any) =>
     m.pack?.pack_id === packId && sel.nexus_mod_id != null && m.nexus_mod_id === sel.nexus_mod_id);
-  if (existing && !(await showConfirm(`Replaces ${existing.version} in ${pack?.name ?? packId} with ${sel.version}?`))) return;
+  if (existing && !(await showConfirm(`Replaces ${copyLabel(existing)} in ${pack?.name ?? packId} with ${copyLabel(sel)}?`))) return;
   try {
     const newKey: string = await invoke("move_to_pack", { key: sel.id, packId });
     await reselect(newKey);
@@ -192,6 +193,13 @@ const cleanDescription = computed(() => {
       <div class="detail-row" v-if="store.selectedMod.version">
         <span class="detail-label">Version</span>
         <span class="detail-value">{{ store.selectedMod.version }}</span>
+      </div>
+      <div class="detail-row" v-if="!store.selectedMod.is_online">
+        <span class="detail-label">File</span>
+        <span class="detail-value" v-if="store.selectedMod.installed_file" :title="store.selectedMod.installed_file.file_name">
+          {{ fileLabel(store.selectedMod) || store.selectedMod.installed_file.name }}<template v-if="categoryNote(store.selectedMod.installed_file)"> ({{ categoryNote(store.selectedMod.installed_file) }})</template>
+        </span>
+        <span class="detail-value" v-else>Unknown</span>
       </div>
       
       <div class="detail-row" v-if="store.selectedMod.pack">

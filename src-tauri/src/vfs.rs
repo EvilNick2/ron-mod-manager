@@ -28,6 +28,8 @@ pub struct ModInfo {
     pub enabled: bool,
     pub addons: Vec<AddonInfo>,
     pub pack: Option<PackRef>,
+    /// The Nexus file the mod was installed from, when known
+    pub installed_file: Option<crate::api::NexusFile>,
 }
 
 const STAGING_PREFIXES: [&str; 3] = [".import-", ".fork-", ".deleting-"];
@@ -88,7 +90,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
         id: key.clone(),
         name: folder.clone(),
         description: "No metadata found.".to_string(),
-        version: "1.0.0".to_string(),
+        version: String::new(),
         latest_version: None,
         update_available: false,
         nexus_mod_id: folder.parse::<u32>().ok(),
@@ -97,6 +99,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
         enabled: false,
         addons: Vec::new(),
         pack,
+        installed_file: None,
     };
 
     if let Ok(content) = fs::read_to_string(&metadata_path) {
@@ -134,6 +137,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
             if let Some(enabled) = parsed.get("enabled").and_then(|e| e.as_bool()) {
                 info.enabled = enabled;
             }
+            info.installed_file = parsed.get("installed_file").and_then(|f| serde_json::from_value(f.clone()).ok());
         }
     }
     
@@ -3398,6 +3402,20 @@ mod tests {
         assert!(!m.join(".no-game-path").exists());
         assert_eq!(names(&m), ["7000", "CS"]);
         assert!(flag_enabled(&m.join("7000")));
+    }
+
+    #[test]
+    fn scan_reads_the_installed_file_and_invents_no_version() {
+        let m = scratch("scan-file");
+        put(&m, "183/metadata.json", br#"{"name": "Judge", "installed_file": {"file_id": 330, "name": "Australian Accent For Judge", "version": "1.0", "category": "MAIN", "file_name": "a.zip", "uploaded_timestamp": 1}}"#);
+        put(&m, "4296/a.pak", b"a");
+        let mods = scan_dir(&m);
+        let judge = mods.iter().find(|x| x.id == "183").unwrap();
+        let file = judge.installed_file.as_ref().unwrap();
+        assert_eq!((file.file_id, file.version.as_deref()), (330, Some("1.0")));
+        let bare = mods.iter().find(|x| x.id == "4296").unwrap();
+        assert!(bare.installed_file.is_none());
+        assert_eq!(bare.version, "");
     }
 
     #[test]

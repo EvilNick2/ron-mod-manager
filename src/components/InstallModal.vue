@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { refreshMods } from "../packActions";
+import { copyLabel } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
 import { computed, ref, watch } from "vue";
@@ -50,10 +51,10 @@ async function startInstall() {
     const packName = store.packs.find((p) => p.pack_id === packId)?.name ?? packId;
     let question = "";
     if (packCopy) {
-      question = `Replaces ${packCopy.version} in ${packName} with ${archive}?`;
+      question = `Replaces ${copyLabel(packCopy)} in ${packName} with ${archive}?`;
       if (root) question += " The hand installed copy will be replaced too.";
     } else if (root) {
-      question = `Replaces the hand installed copy ${root.version} with ${archive}?`;
+      question = `Replaces the hand installed copy ${copyLabel(root)} with ${archive}?`;
     }
     if (question && !(await showConfirm(question))) return;
   }
