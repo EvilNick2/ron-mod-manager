@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Serialize, Deserialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use crate::server::Progress;
 use serde_json::Value;
 use crate::packs::{ensure_editable, ensure_pack_editable, mark_dirty, mark_pack_dirty, link_prefix, read_manifest, write_manifest, PackManifest, resolve_for_delete, resolve_key, parse_key, KeyKind, PackRef};
@@ -68,10 +68,7 @@ pub fn get_mods_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
     let mut base_dir = if let Some(path_str) = config.mod_storage_path {
         PathBuf::from(path_str)
     } else {
-        let mut d = app_handle.path().config_dir().map_err(|e| e.to_string())?;
-        d.push("ron-mod-manager");
-        d.push("mods");
-        d
+        crate::config::app_dir(app_handle)?.join("mods")
     };
     
     base_dir.push("ReadyOrNot");
@@ -1962,10 +1959,54 @@ pub async fn install_addon(app_handle: tauri::AppHandle, mod_id: String, archive
     Ok(added_files)
 }
 
-pub(crate) fn get_paks_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+/// Copies the real game's folders into `fake`, each file a few bytes naming its path.
+/// Only reads `real`. Links are skipped, so the installed app's mod links are not copied.
+fn build_stand_in_game(real: &Path, fake: &Path) -> Result<(), String> {
+    fn walk(real: &Path, fake: &Path, rel: &Path) -> Result<(), String> {
+        let Ok(entries) = fs::read_dir(real.join(rel)) else { return Ok(()) };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else { continue };
+            let rel = rel.join(entry.file_name());
+            let out = fake.join(&rel);
+            if kind.is_dir() {
+                fs::create_dir_all(&out).map_err(|e| format!("Failed to create {}: {}", out.display(), e))?;
+                walk(real, fake, &rel)?;
+            } else if kind.is_file() {
+                let label = format!("stand-in for {}", rel.to_string_lossy().replace('\\', "/"));
+                fs::write(&out, label).map_err(|e| format!("Failed to create {}: {}", out.display(), e))?;
+            }
+        }
+        Ok(())
+    }
+    for dir in ["ReadyOrNot/Content/Paks", "ReadyOrNot/Binaries/Win64"] {
+        let out = fake.join(dir);
+        fs::create_dir_all(&out).map_err(|e| format!("Failed to create {}: {}", out.display(), e))?;
+    }
+    walk(real, fake, Path::new(""))
+}
+
+/// The game folder mods are deployed into. Dev builds use a stand-in under the dev app folder,
+/// built once from the real game, so nothing a dev build does reaches the real install.
+pub(crate) fn get_game_root(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
     let config = crate::config::load_config(app_handle.clone()).map_err(|e| e.to_string())?;
-    let game_path_str = config.game_path.ok_or("Game installation path is not set!")?;
-    let mut paks_dir = PathBuf::from(game_path_str);
+    let game_path = PathBuf::from(config.game_path.ok_or("Game installation path is not set!")?);
+    if !cfg!(debug_assertions) {
+        return Ok(game_path);
+    }
+    let fake = crate::config::app_dir(app_handle)?.join("game");
+    if !fake.exists() {
+        let real = if game_path.ends_with("Paks") {
+            game_path.ancestors().nth(3).map(Path::to_path_buf).unwrap_or(game_path)
+        } else {
+            game_path
+        };
+        build_stand_in_game(&real, &fake)?;
+    }
+    Ok(fake)
+}
+
+pub(crate) fn get_paks_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let mut paks_dir = get_game_root(app_handle)?;
     if !paks_dir.ends_with("Paks") {
         paks_dir.push("ReadyOrNot");
         paks_dir.push("Content");
@@ -2063,6 +2104,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stand_in_game_mirrors_the_real_one_without_touching_it() {
+        let real = scratch("real-game");
+        for f in ["ReadyOrNot/Content/Paks/pakchunk0-Windows.pak", "ReadyOrNot/Binaries/Win64/ReadyOrNot.exe"] {
+            let p = real.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"real bytes").unwrap();
+        }
+        fs::create_dir_all(real.join("ReadyOrNot/Content/FMOD")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real.join("ReadyOrNot/Binaries/Win64/ReadyOrNot.exe"), real.join("ReadyOrNot/Content/Paks/3063_x.pak")).unwrap();
+
+        let fake = scratch("fake-game").join("game");
+        build_stand_in_game(&real, &fake).unwrap();
+
+        let pak = fake.join("ReadyOrNot/Content/Paks/pakchunk0-Windows.pak");
+        assert_eq!(fs::read_to_string(&pak).unwrap(), "stand-in for ReadyOrNot/Content/Paks/pakchunk0-Windows.pak");
+        assert!(fake.join("ReadyOrNot/Binaries/Win64/ReadyOrNot.exe").is_file());
+        assert!(fake.join("ReadyOrNot/Content/FMOD").is_dir());
+        assert!(!fake.join("ReadyOrNot/Content/Paks/3063_x.pak").exists());
+        assert_eq!(fs::read(real.join("ReadyOrNot/Content/Paks/pakchunk0-Windows.pak")).unwrap(), b"real bytes");
+    }
+
+    #[test]
+    fn stand_in_game_without_a_real_one_still_has_the_mod_folders() {
+        let fake = scratch("fake-bare").join("game");
+        build_stand_in_game(&fake.with_file_name("missing"), &fake).unwrap();
+        assert!(fake.join("ReadyOrNot/Content/Paks").is_dir());
+        assert!(fake.join("ReadyOrNot/Binaries/Win64").is_dir());
     }
 
     #[test]

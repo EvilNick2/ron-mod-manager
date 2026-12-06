@@ -126,7 +126,8 @@ pub fn run() {
             updater::check_for_app_update,
             updater::install_app_update,
             usage::report_pack_use_on_open,
-            usage::set_report_pack_use
+            usage::set_report_pack_use,
+            usage::pack_use_blocked
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

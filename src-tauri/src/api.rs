@@ -84,20 +84,10 @@ pub fn open_browser_url(app_handle: tauri::AppHandle, url: String) -> Result<(),
 
 #[tauri::command]
 pub fn open_game_path(app_handle: tauri::AppHandle) -> Result<(), String> {
-    let config = crate::config::load_config(app_handle.clone()).map_err(|e| e.to_string())?;
-    if let Some(path) = config.game_path {
-        let mut paks_mod_dir = std::path::PathBuf::from(path);
-        if !paks_mod_dir.ends_with("Paks") {
-            paks_mod_dir.push("ReadyOrNot");
-            paks_mod_dir.push("Content");
-            paks_mod_dir.push("Paks");
-        }
-        
-        app_handle.opener().open_path(paks_mod_dir.to_string_lossy().to_string(), None::<&str>)
-            .map_err(|e| format!("Failed to open folder: {}", e))
-    } else {
-        Err("Game path is not set yet.".to_string())
-    }
+    let paks_dir = crate::vfs::get_paks_dir(&app_handle).map_err(|_| "Game path is not set yet.".to_string())?;
+    std::fs::create_dir_all(&paks_dir).map_err(|e| format!("Failed to create {}: {}", paks_dir.display(), e))?;
+    app_handle.opener().open_path(paks_dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("Failed to open folder: {}", e))
 }
 
 #[tauri::command]
