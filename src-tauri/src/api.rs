@@ -47,6 +47,68 @@ pub async fn fetch_mod_metadata(game_domain: String, mod_id: u32) -> Result<Valu
     }
 }
 
+/// One downloadable file on a mod's Nexus files tab, such as a "Low" or "ATAK" variant
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct NexusFile {
+    pub file_id: u64,
+    pub name: String,
+    pub version: Option<String>,
+    pub category: Option<String>,
+    pub file_name: String,
+    pub uploaded_timestamp: u64,
+}
+
+pub(crate) fn parse_mod_files(json: &Value) -> Vec<NexusFile> {
+    let text = |f: &Value, key: &str| f.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    json.get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some(NexusFile {
+            file_id: f.get("file_id")?.as_u64()?,
+            name: text(f, "name")?,
+            version: text(f, "version"),
+            category: text(f, "category_name"),
+            file_name: text(f, "file_name")?,
+            uploaded_timestamp: f.get("uploaded_timestamp").and_then(Value::as_u64).unwrap_or(0),
+        }))
+        .collect()
+}
+
+// The upload time Nexus puts at the end of its archive names, `<title>-<mod id>-<version>-<time>.zip`,
+// still there when a browser adds " (1)" or the title was changed
+fn upload_time_in_name(archive_name: &str) -> Option<u64> {
+    let stem = archive_name.rsplit_once('.').map_or(archive_name, |(stem, _)| stem);
+    let stem = match stem.rsplit_once(" (") {
+        Some((head, tail)) if tail.ends_with(')') && tail[..tail.len() - 1].chars().all(|c| c.is_ascii_digit()) => head,
+        _ => stem,
+    };
+    let (_, time) = stem.rsplit_once('-')?;
+    (time.len() >= 9 && time.chars().all(|c| c.is_ascii_digit())).then(|| time.parse().ok()).flatten()
+}
+
+/// The Nexus file an archive was downloaded as: by its exact name, else by the upload time in its name
+pub(crate) fn match_file<'a>(archive_name: &str, files: &'a [NexusFile]) -> Option<&'a NexusFile> {
+    files.iter().find(|f| f.file_name.eq_ignore_ascii_case(archive_name)).or_else(|| {
+        let time = upload_time_in_name(archive_name)?;
+        files.iter().find(|f| f.uploaded_timestamp == time)
+    })
+}
+
+pub async fn fetch_mod_files(game_domain: &str, mod_id: u32) -> Result<Vec<NexusFile>, String> {
+    let api_key = crate::config::get_api_key()?.ok_or("No API key found. Please log in first.")?;
+    let url = format!("https://api.nexusmods.com/v1/games/{}/mods/{}/files.json", game_domain, mod_id);
+    let mut headers = HeaderMap::new();
+    headers.insert("apikey", HeaderValue::from_str(&api_key).map_err(|e| e.to_string())?);
+    headers.insert("accept", HeaderValue::from_static("application/json"));
+    let res = reqwest::Client::new().get(&url).headers(headers).send().await.map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("Nexus API Error: {}", res.status()));
+    }
+    let json = res.json::<Value>().await.map_err(|e| e.to_string())?;
+    Ok(parse_mod_files(&json))
+}
+
 pub fn fetch_mod_changelogs_blocking(game_domain: &str, mod_id: u32) -> Result<Value, String> {
     let api_key = crate::config::get_api_key()?.ok_or("No API key found. Please log in first.")?;
     let url = format!("https://api.nexusmods.com/v1/games/{}/mods/{}/changelogs.json", game_domain, mod_id);
@@ -335,7 +397,7 @@ pub async fn download_online_mod(app_handle: tauri::AppHandle, game_domain: Stri
         file.write_all(&chunk).map_err(|e| e.to_string())?;
     }
 
-    crate::vfs::install_mod_archive(app_handle.clone(), temp_zip.to_string_lossy().to_string(), mod_id.to_string()).await?;
+    crate::vfs::install_mod_archive(app_handle.clone(), temp_zip.to_string_lossy().to_string(), mod_id.to_string(), Some(file_id)).await?;
     std::fs::remove_file(temp_zip).ok();
 
     Ok(())
@@ -352,5 +414,47 @@ mod browser_url_tests {
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "smb://host/share", "steam://run/1144200", "not a url", ""] {
             assert!(browser_url(bad).is_err(), "{} should be refused", bad);
         }
+    }
+}
+
+#[cfg(test)]
+mod nexus_file_tests {
+    use super::{match_file, parse_mod_files, NexusFile};
+
+    fn files() -> Vec<NexusFile> {
+        let json: serde_json::Value = serde_json::from_str(include_str!("../testdata/nexus_files_3063.json")).unwrap();
+        parse_mod_files(&json)
+    }
+
+    #[test]
+    fn parses_every_file() {
+        let files = files();
+        assert_eq!(files.len(), 34);
+        let atak = files.iter().find(|f| f.file_name == "Better Vests Remastered ATAK-3063-8-1773755370.zip").unwrap();
+        assert_eq!((atak.name.as_str(), atak.version.as_deref(), atak.category.as_deref()), ("Better Vests Remastered ATAK", Some("8"), Some("MAIN")));
+        assert_eq!(atak.uploaded_timestamp, 1773755370);
+    }
+
+    #[test]
+    fn matches_the_archive_name_nexus_serves() {
+        let files = files();
+        let f = match_file("Better Vests Remastered Standard-3063-10-1773756244.zip", &files).unwrap();
+        assert_eq!((f.name.as_str(), f.version.as_deref()), ("Better Vests Remastered Standard", Some("10")));
+    }
+
+    #[test]
+    fn matches_a_renamed_download_by_its_upload_time() {
+        let files = files();
+        let dup = match_file("Better Vests Remastered ATAK-3063-8-1773755370 (1).zip", &files).unwrap();
+        assert_eq!(dup.version.as_deref(), Some("8"));
+        let renamed = match_file("atak-3063-8-1773755370.7z", &files).unwrap();
+        assert_eq!(renamed.name, "Better Vests Remastered ATAK");
+    }
+
+    #[test]
+    fn an_unknown_archive_matches_nothing() {
+        let files = files();
+        assert!(match_file("vests.zip", &files).is_none());
+        assert!(match_file("Better Vests-3063-8-1111111111.zip", &files).is_none());
     }
 }

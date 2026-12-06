@@ -213,7 +213,7 @@ fn merge_update_check(existing: &Value, fresh: Value, mod_id: u32) -> Value {
         .or_else(|| latest.clone());
     let mut merged = fresh;
     if let Some(obj) = merged.as_object_mut() {
-        for key in ["enabled", "addons"] {
+        for key in ["enabled", "addons", "installed_file"] {
             if let Some(value) = existing.get(key) {
                 obj.insert(key.to_string(), value.clone());
             }
@@ -421,7 +421,7 @@ fn replace_from_archive(mods_dir: &Path, paks_dir: Option<&Path>, mod_id: &str, 
 }
 
 #[tauri::command]
-pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: String, mod_id: String) -> Result<(), String> {
+pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: String, mod_id: String, file_id: Option<u64>) -> Result<(), String> {
     let mods_dir = get_mods_dir(&app_handle)?;
     if !matches!(parse_key(&mod_id)?, KeyKind::Loose(_)) {
         return Err(format!("Archives can only be installed to a loose mod, not {}", mod_id));
@@ -454,6 +454,15 @@ pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: Str
                 }
             }
         }
+
+        // Best effort: an install still succeeds when Nexus cannot say which file this was
+        let archive_name = Path::new(&archive_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let files = crate::api::fetch_mod_files("readyornot", mod_id_num).await.unwrap_or_default();
+        let file = match file_id {
+            Some(id) => files.iter().find(|f| f.file_id == id),
+            None => crate::api::match_file(&archive_name, &files),
+        };
+        set_installed_file(&target_dir, file);
     }
 
     set_enabled_flag(&target_dir, was_enabled);
@@ -572,6 +581,24 @@ pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
 #[cfg(windows)]
 pub(crate) fn sweep_orphans(_paks_dir: &Path, _mods_dir: &Path) -> usize {
     0
+}
+
+/// Records which Nexus file the mod's files came from, or forgets it when that is not known
+fn set_installed_file(mod_dir: &Path, file: Option<&crate::api::NexusFile>) {
+    let metadata_path = mod_dir.join("metadata.json");
+    let mut parsed = fs::read_to_string(&metadata_path)
+        .ok()
+        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = parsed.as_object_mut() {
+        match file.and_then(|f| serde_json::to_value(f).ok()) {
+            Some(value) => obj.insert("installed_file".to_string(), value),
+            None => obj.remove("installed_file"),
+        };
+    }
+    if let Ok(json_str) = serde_json::to_string_pretty(&parsed) {
+        fs::write(&metadata_path, json_str).ok();
+    }
 }
 
 pub(crate) fn set_enabled_flag(mod_dir: &Path, enabled: bool) {
@@ -3371,6 +3398,29 @@ mod tests {
         assert!(!m.join(".no-game-path").exists());
         assert_eq!(names(&m), ["7000", "CS"]);
         assert!(flag_enabled(&m.join("7000")));
+    }
+
+    #[test]
+    fn update_check_keeps_the_installed_file() {
+        let file = serde_json::json!({"file_id": 9, "name": "Low", "version": "1.6", "category": "MAIN", "file_name": "Low-183-1-6-1.zip", "uploaded_timestamp": 1});
+        let existing = serde_json::json!({"version": "1.6", "installed_file": file});
+        let merged = merge_update_check(&existing, serde_json::json!({"name": "Speed", "version": "1.6"}), 183);
+        assert_eq!(merged["installed_file"], file);
+    }
+
+    #[test]
+    fn installing_records_or_clears_the_file() {
+        let dir = scratch("installed-file");
+        put(&dir, "metadata.json", br#"{"name": "Speed", "installed_file": {"file_id": 1}}"#);
+        let low = crate::api::NexusFile {
+            file_id: 9, name: "Low".into(), version: Some("1.6".into()), category: Some("MAIN".into()),
+            file_name: "Low-183-1-6-1.zip".into(), uploaded_timestamp: 1,
+        };
+        set_installed_file(&dir, Some(&low));
+        let meta = read_json(&dir.join("metadata.json"));
+        assert_eq!((meta["name"].as_str(), meta["installed_file"]["name"].as_str(), meta["installed_file"]["file_id"].as_u64()), (Some("Speed"), Some("Low"), Some(9)));
+        set_installed_file(&dir, None);
+        assert!(read_json(&dir.join("metadata.json")).get("installed_file").is_none());
     }
 
     #[test]
