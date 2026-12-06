@@ -241,12 +241,17 @@ export function opName(packId: string): string {
   return store.packs.find((p) => p.pack_id === packId)?.name ?? store.opNames[packId] ?? packId;
 }
 
-const UPLOAD_STAGES = ["uploading", "checking_server"];
-const CANCEL_STAGES = ["downloading", "waiting", "signing_in", ...UPLOAD_STAGES];
+// Matches export_op_key in vfs.rs
+const PRESET_PREFIX = "preset:";
 
-// Only transfers and sign-ins can be cancelled, and transfers only while they are still moving files or waiting to retry
+const UPLOAD_STAGES = ["uploading", "checking_server"];
+const CANCEL_STAGES = ["downloading", "waiting", "signing_in", "exporting", ...UPLOAD_STAGES];
+
+// Only transfers, pack exports and sign-ins can be cancelled, and transfers only while they are still moving files or waiting to retry.
+// A saved preset export holds no pack, so the backend has nothing to cancel.
 export function canCancel(packId: string): boolean {
   const stage = store.packProgress[packId]?.stage ?? "";
+  if (packId.startsWith(PRESET_PREFIX)) return false;
   return !!store.inFlight[packId] && CANCEL_STAGES.includes(stage);
 }
 
@@ -262,14 +267,18 @@ export async function cancelPackOp(packId: string): Promise<void> {
     }
     return;
   }
-  const upload = UPLOAD_STAGES.includes(store.packProgress[packId]?.stage ?? "");
+  const stage = store.packProgress[packId]?.stage ?? "";
+  const upload = UPLOAD_STAGES.includes(stage);
+  const exporting = stage === "exporting";
   const confirmed = await showConfirm(
     upload
       ? `Cancel publishing ${opName(packId)}? The version already on the server stays as it is.`
-      : `Cancel downloading ${opName(packId)}? Nothing will be changed.`,
+      : exporting
+        ? `Cancel exporting ${opName(packId)}? The unfinished zip will be deleted.`
+        : `Cancel downloading ${opName(packId)}? Nothing will be changed.`,
     {
-      confirmLabel: upload ? "Cancel publish" : "Cancel download",
-      cancelLabel: upload ? "Keep publishing" : "Keep downloading",
+      confirmLabel: upload ? "Cancel publish" : exporting ? "Cancel export" : "Cancel download",
+      cancelLabel: upload ? "Keep publishing" : exporting ? "Keep exporting" : "Keep downloading",
       danger: true,
     },
   );
@@ -518,9 +527,6 @@ export async function importArchive(archivePath: string): Promise<void> {
   if (imported.label) await checkPackUpdates();
 }
 
-// Matches export_op_key in vfs.rs
-const PRESET_PREFIX = "preset:";
-
 async function exportZip(key: string, label: string, presetName: string, fileName: string, version?: string): Promise<void> {
   try {
     const savePath: string | null = await invoke("pick_export_path", { fileName });
@@ -537,6 +543,7 @@ async function exportZip(key: string, label: string, presetName: string, fileNam
     }
     await showAlert(`Exported ${label} to ${savePath}`);
   } catch (e: any) {
+    if (e === CANCELLED) return;
     console.error("Failed to export:", e);
     await showAlert(`Failed to export ${label}: ${e}`);
   }

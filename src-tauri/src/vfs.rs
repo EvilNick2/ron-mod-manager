@@ -1257,15 +1257,29 @@ fn export_op_key(preset_name: &str) -> String {
 }
 
 /// Writes the zip, reporting progress as stage `exporting`. A failed export removes the partial zip.
-fn write_pack_zip(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)], op_key: &str, emit: &mut dyn FnMut(Progress)) -> Result<(), String> {
-    let result = write_zip_items(out, preset_json, folders, op_key, emit);
+fn write_pack_zip(
+    out: &Path,
+    preset_json: &Value,
+    folders: &[(String, PathBuf)],
+    op_key: &str,
+    cancel: &dyn Fn() -> bool,
+    emit: &mut dyn FnMut(Progress),
+) -> Result<(), String> {
+    let result = write_zip_items(out, preset_json, folders, op_key, cancel, emit);
     if result.is_err() {
         let _ = fs::remove_file(out);
     }
     result
 }
 
-fn write_zip_items(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)], op_key: &str, emit: &mut dyn FnMut(Progress)) -> Result<(), String> {
+fn write_zip_items(
+    out: &Path,
+    preset_json: &Value,
+    folders: &[(String, PathBuf)],
+    op_key: &str,
+    cancel: &dyn Fn() -> bool,
+    emit: &mut dyn FnMut(Progress),
+) -> Result<(), String> {
     let mut items = Vec::new();
     for (name, src) in folders {
         items.push(ZipItem::Dir(format!("{}/", name)));
@@ -1307,6 +1321,9 @@ fn write_zip_items(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)
         zip.start_file(name.as_str(), options.large_file(size >= u32::MAX as u64)).map_err(|e| e.to_string())?;
         let mut bytes_done = 0u64;
         loop {
+            if cancel() {
+                return Err(crate::server::CANCELLED.to_string());
+            }
             let n = std::io::Read::read(&mut src, &mut buf).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
             if n == 0 {
                 break;
@@ -1392,12 +1409,18 @@ pub async fn export_preset(app_handle: tauri::AppHandle, preset_name: String, ve
     let mods_dir = get_mods_dir(&app_handle)?;
     let (preset_json, folders) = export_plan(&mods_dir, &config.presets, &preset_name, version)?;
     let op_key = export_op_key(&preset_name);
+    // A pack export holds the pack so nothing changes it mid zip, and so it can be cancelled. A saved preset has no folder to hold.
+    let op = match preset_name.strip_prefix("pack:") {
+        Some(pack_id) => Some(OpGuard::begin_named(&mods_dir.join(pack_id), OpKind::Export, preset_json["name"].as_str().unwrap_or(pack_id))?),
+        None => None,
+    };
     let handle = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut emit = |p: Progress| {
             let _ = handle.emit("pack-progress", p);
         };
-        write_pack_zip(Path::new(&save_path), &preset_json, &folders, &op_key, &mut emit)
+        let cancel = || op.as_ref().is_some_and(OpGuard::cancelled);
+        write_pack_zip(Path::new(&save_path), &preset_json, &folders, &op_key, &cancel, &mut emit)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2922,7 +2945,7 @@ mod tests {
         let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
         assert_eq!(json["version"], "1.5");
         assert_eq!(json["mod_ids"], serde_json::json!(["3311"]));
-        write_pack_zip(&out, &json, &folders, "CS", &mut |_| {}).unwrap();
+        write_pack_zip(&out, &json, &folders, "CS", &|| false, &mut |_| {}).unwrap();
         let zip = zip::ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
         let entries: Vec<_> = zip.file_names().map(String::from).collect();
         assert!(entries.iter().all(|n| !n.contains("//")), "{:?}", entries);
@@ -2937,13 +2960,24 @@ mod tests {
         put(&m, "CS/3311/big.pak", &vec![7u8; 3 * 1024 * 1024]);
         let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
         let mut events = Vec::new();
-        write_pack_zip(&out, &json, &folders, "CS", &mut |p| events.push(p)).unwrap();
+        write_pack_zip(&out, &json, &folders, "CS", &|| false, &mut |p| events.push(p)).unwrap();
 
         let last = events.last().unwrap();
         assert!(events.iter().all(|p| p.stage == "exporting" && p.pack_id == "CS"));
         assert_eq!((last.done, last.total), (3, 3));
         assert_eq!((last.overall_done, last.overall_total), (3 * 1024 * 1024 + 2, 3 * 1024 * 1024 + 2));
         assert!(events.windows(2).all(|w| w[0].overall_done <= w[1].overall_done));
+    }
+
+    #[test]
+    fn cancelled_export_leaves_no_zip() {
+        let m = scratch("export-cancel");
+        let out = scratch("export-cancel-out").join("cs.zip");
+        cs_pack(&m);
+        let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
+        let err = write_pack_zip(&out, &json, &folders, "CS", &|| true, &mut |_| {}).unwrap_err();
+        assert_eq!(err, crate::server::CANCELLED);
+        assert!(!out.exists());
     }
 
     #[test]
@@ -2965,7 +2999,7 @@ mod tests {
             return; // running as root, permissions are not enforced
         }
         let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
-        let err = write_pack_zip(&out, &json, &folders, "CS", &mut |_| {}).unwrap_err();
+        let err = write_pack_zip(&out, &json, &folders, "CS", &|| false, &mut |_| {}).unwrap_err();
         assert!(err.contains("a.pak"), "{}", err);
         assert!(!out.exists());
     }
@@ -2977,7 +3011,7 @@ mod tests {
         let out = scratch("round-out").join("cs.zip");
         cs_pack(&m);
         let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", Some("1.6".into())).unwrap();
-        write_pack_zip(&out, &json, &folders, "CS", &mut |_| {}).unwrap();
+        write_pack_zip(&out, &json, &folders, "CS", &|| false, &mut |_| {}).unwrap();
 
         let m2 = scratch("round-mods2");
         let p2 = scratch("round-paks2");

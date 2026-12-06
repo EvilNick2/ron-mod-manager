@@ -215,6 +215,7 @@ pub fn inspect_invite(conn: &Conn, code: &str, mods_dir: &Path, switch_from: Opt
 pub(crate) enum OpKind {
     Download,
     Publish,
+    Export,
     Local,
 }
 
@@ -223,7 +224,7 @@ struct RunningOp {
     flag: Arc<AtomicBool>,
 }
 
-// Every op that writes to a pack, keyed by pack folder. The cancel flag is read by downloads and publishes.
+// Every op that writes to a pack, keyed by pack folder. The cancel flag is read by downloads, publishes and exports.
 static RUNNING: Mutex<BTreeMap<PathBuf, RunningOp>> = Mutex::new(BTreeMap::new());
 
 fn running() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, RunningOp>> {
@@ -263,10 +264,10 @@ impl Drop for OpGuard {
     }
 }
 
-/// Asks the download or publish running for a pack to stop. False when none is running.
+/// Asks the download, publish or export running for a pack to stop. False when none is running.
 pub(crate) fn request_cancel(pack_dir: &Path) -> bool {
     match running().get(pack_dir) {
-        Some(op) if matches!(op.kind, OpKind::Download | OpKind::Publish) => {
+        Some(op) if matches!(op.kind, OpKind::Download | OpKind::Publish | OpKind::Export) => {
             op.flag.store(true, Ordering::Relaxed);
             true
         }
