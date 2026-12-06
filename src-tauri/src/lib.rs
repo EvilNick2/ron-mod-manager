@@ -79,6 +79,7 @@ pub fn run() {
             manage::remove_server_user,
             publish::publish_pack_cmd,
             publish::list_dirty_packs,
+            publish::close_blocked_now,
             publish::force_close,
             subscribe::inspect_pack_link,
             subscribe::add_pack_from_link,

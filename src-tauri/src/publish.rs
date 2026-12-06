@@ -634,20 +634,23 @@ pub struct CloseBlocked {
     pub dirty: Vec<PackRef>,
     pub uploading: Vec<PackRef>,
     pub downloading: Vec<PackRef>,
+    pub exporting: Vec<PackRef>,
 }
 
 /// None when nothing stops the app from closing
 pub fn close_blocked(mods_dir: &Path) -> Option<CloseBlocked> {
     let uploading = publishing_packs(mods_dir);
     let downloading = running_packs(mods_dir, OpKind::Download);
+    let mut exporting = running_packs(mods_dir, OpKind::Export);
+    exporting.extend(crate::vfs::exporting_presets());
     let dirty: Vec<PackRef> = dirty_packs(mods_dir)
         .into_iter()
         .filter(|d| !uploading.iter().any(|u| u.pack_id == d.pack_id))
         .collect();
-    if dirty.is_empty() && uploading.is_empty() && downloading.is_empty() {
+    if dirty.is_empty() && uploading.is_empty() && downloading.is_empty() && exporting.is_empty() {
         None
     } else {
-        Some(CloseBlocked { dirty, uploading, downloading })
+        Some(CloseBlocked { dirty, uploading, downloading, exporting })
     }
 }
 
@@ -655,6 +658,12 @@ pub fn close_blocked(mods_dir: &Path) -> Option<CloseBlocked> {
 pub fn list_dirty_packs(app_handle: tauri::AppHandle) -> Result<Vec<PackRef>, String> {
     let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
     Ok(dirty_packs(&mods_dir))
+}
+
+/// What still stops the app from closing, for a close warning that is already open
+#[tauri::command]
+pub fn close_blocked_now(app_handle: tauri::AppHandle) -> Result<Option<CloseBlocked>, String> {
+    Ok(close_blocked(&crate::vfs::get_mods_dir(&app_handle)?))
 }
 
 #[tauri::command]
@@ -1629,6 +1638,19 @@ mod tests {
         assert_eq!(blocked.downloading[0].pack_id, "Fresh-Pack");
         assert!(blocked.dirty.is_empty() && blocked.uploading.is_empty());
         drop(guard);
+        assert!(close_blocked(&mods).is_none());
+    }
+
+    #[test]
+    fn close_blocked_while_exporting() {
+        let mods = scratch("close-exporting");
+        let guard = OpGuard::begin(&mods.join("Export-Pack"), OpKind::Export).unwrap();
+        let preset = crate::vfs::PresetExport::begin("Close Guard Preset").unwrap();
+        let blocked = close_blocked(&mods).unwrap();
+        let ids: Vec<_> = blocked.exporting.iter().map(|p| p.pack_id.as_str()).collect();
+        assert!(ids.contains(&"Export-Pack") && ids.contains(&"preset:Close Guard Preset"), "{:?}", ids);
+        assert!(blocked.dirty.is_empty() && blocked.uploading.is_empty() && blocked.downloading.is_empty());
+        drop((guard, preset));
         assert!(close_blocked(&mods).is_none());
     }
 

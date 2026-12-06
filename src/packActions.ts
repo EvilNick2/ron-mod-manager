@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
-  store, type ModRef, type PackManifest, type PackProgress, type PackRef, type ServerStatus, type ServerUser, type UpdateCheck
+  store, type CloseBlocked, type ModRef, type PackManifest, type PackProgress, type PackRef, type ServerStatus, type ServerUser, type UpdateCheck
 } from "./store";
 import { showAlert, showChoice, showConfirm, showCopy, showPrompt } from "./dialogs";
 
@@ -232,6 +232,17 @@ export function endOp(packId: string): void {
   delete store.opNames[packId];
   delete store.progressHidden[packId];
   delete store.cancelling[packId];
+  if (store.closeBlocked) refreshCloseBlocked();
+}
+
+// An open close warning is a snapshot, so it is checked again when an op ends. Nothing left closes the warning, not the app.
+async function refreshCloseBlocked(): Promise<void> {
+  try {
+    const blocked = await invoke("close_blocked_now") as CloseBlocked | null;
+    if (store.closeBlocked) store.closeBlocked = blocked;
+  } catch (e) {
+    console.error("Failed to recheck what blocks closing:", e);
+  }
 }
 
 // The error a download or upload op rejects with when the player cancels it, matching server::CANCELLED
