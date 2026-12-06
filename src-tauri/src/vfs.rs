@@ -1226,38 +1226,55 @@ pub async fn get_pack_size(app_handle: tauri::AppHandle, pack_id: String) -> Res
     tauri::async_runtime::spawn_blocking(move || pack_size(&pack_dir)).await.map_err(|e| e.to_string())
 }
 
-fn zip_dir(
-    dir: &Path,
-    prefix: &str,
-    writer: &mut zip::ZipWriter<std::fs::File>,
-    options: zip::write::SimpleFileOptions,
-) -> Result<(), String> {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let new_prefix = if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}/{}", prefix, name)
-            };
-            
-            if path.is_dir() {
-                writer.add_directory(&format!("{}/", new_prefix), options).map_err(|e| e.to_string())?;
-                zip_dir(&path, &new_prefix, writer, options)?;
-            } else {
-                writer.start_file(&new_prefix, options).map_err(|e| e.to_string())?;
-                if let Ok(mut f) = std::fs::File::open(&path) {
-                    std::io::copy(&mut f, writer).map_err(|e| e.to_string())?;
-                }
-            }
+enum ZipItem {
+    Dir(String),
+    File(String, PathBuf, u64),
+}
+
+// Every folder and file under `dir`, named as they go in the zip. A folder that cannot be read fails the export.
+fn zip_items(dir: &Path, prefix: &str, out: &mut Vec<ZipItem>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {}", dir.display(), e))?;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("Failed to read {}: {}", dir.display(), e))?.path();
+        let name = format!("{}/{}", prefix, path.file_name().unwrap_or_default().to_string_lossy());
+        if path.is_dir() {
+            out.push(ZipItem::Dir(format!("{}/", name)));
+            zip_items(&path, &name, out)?;
+        } else {
+            let size = fs::metadata(&path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?.len();
+            out.push(ZipItem::File(name, path, size));
         }
     }
     Ok(())
 }
 
-fn write_pack_zip(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)]) -> Result<(), String> {
-    let file = std::fs::File::create(out).map_err(|e| e.to_string())?;
+/// The id export progress is reported under: the pack id, or `preset:<name>` for a saved preset
+fn export_op_key(preset_name: &str) -> String {
+    match preset_name.strip_prefix("pack:") {
+        Some(pack_id) => pack_id.to_string(),
+        None => format!("preset:{}", preset_name),
+    }
+}
+
+/// Writes the zip, reporting progress as stage `exporting`. A failed export removes the partial zip.
+fn write_pack_zip(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)], op_key: &str, emit: &mut dyn FnMut(Progress)) -> Result<(), String> {
+    let result = write_zip_items(out, preset_json, folders, op_key, emit);
+    if result.is_err() {
+        let _ = fs::remove_file(out);
+    }
+    result
+}
+
+fn write_zip_items(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)], op_key: &str, emit: &mut dyn FnMut(Progress)) -> Result<(), String> {
+    let mut items = Vec::new();
+    for (name, src) in folders {
+        items.push(ZipItem::Dir(format!("{}/", name)));
+        zip_items(src, name, &mut items)?;
+    }
+    let total = items.iter().filter(|i| matches!(i, ZipItem::File(..))).count();
+    let overall_total: u64 = items.iter().map(|i| if let ZipItem::File(_, _, size) = i { *size } else { 0 }).sum();
+
+    let file = fs::File::create(out).map_err(|e| format!("Failed to create {}: {}", out.display(), e))?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored);
@@ -1265,12 +1282,47 @@ fn write_pack_zip(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)]
     zip.start_file("preset.json", options).map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut zip, preset_json.to_string().as_bytes()).map_err(|e| e.to_string())?;
 
-    for (name, src) in folders {
-        zip.add_directory(&format!("{}/", name), options).map_err(|e| e.to_string())?;
-        zip_dir(src, name, &mut zip, options)?;
+    let mut throttle = crate::publish::Throttle::new();
+    let mut done = 0usize;
+    let mut overall_done = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    for item in &items {
+        let (name, path, size) = match item {
+            ZipItem::Dir(name) => {
+                zip.add_directory(name.as_str(), options).map_err(|e| e.to_string())?;
+                continue;
+            }
+            ZipItem::File(name, path, size) => (name, path, *size),
+        };
+        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string());
+        let progress = |bytes_done: u64, overall_done: u64, done: usize| {
+            crate::publish::progress_event(op_key, "exporting", done, total, file_name.as_deref(), (bytes_done, size))
+                .overall(overall_done, overall_total)
+        };
+        if throttle.ready() {
+            emit(progress(0, overall_done, done));
+        }
+
+        let mut src = fs::File::open(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        zip.start_file(name.as_str(), options.large_file(size >= u32::MAX as u64)).map_err(|e| e.to_string())?;
+        let mut bytes_done = 0u64;
+        loop {
+            let n = std::io::Read::read(&mut src, &mut buf).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(&mut zip, &buf[..n]).map_err(|e| format!("Failed to write {}: {}", out.display(), e))?;
+            bytes_done += n as u64;
+            overall_done += n as u64;
+            if throttle.ready() {
+                emit(progress(bytes_done, overall_done, done));
+            }
+        }
+        done += 1;
     }
 
     zip.finish().map_err(|e| format!("Failed to complete zip: {}", e))?;
+    emit(crate::publish::progress_event(op_key, "exporting", total, total, None, (0, 0)).overall(overall_done, overall_total));
     Ok(())
 }
 
@@ -1339,7 +1391,16 @@ pub async fn export_preset(app_handle: tauri::AppHandle, preset_name: String, ve
     let config = crate::config::load_config(app_handle.clone())?;
     let mods_dir = get_mods_dir(&app_handle)?;
     let (preset_json, folders) = export_plan(&mods_dir, &config.presets, &preset_name, version)?;
-    write_pack_zip(Path::new(&save_path), &preset_json, &folders)
+    let op_key = export_op_key(&preset_name);
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut emit = |p: Progress| {
+            let _ = handle.emit("pack-progress", p);
+        };
+        write_pack_zip(Path::new(&save_path), &preset_json, &folders, &op_key, &mut emit)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2861,11 +2922,52 @@ mod tests {
         let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
         assert_eq!(json["version"], "1.5");
         assert_eq!(json["mod_ids"], serde_json::json!(["3311"]));
-        write_pack_zip(&out, &json, &folders).unwrap();
+        write_pack_zip(&out, &json, &folders, "CS", &mut |_| {}).unwrap();
         let zip = zip::ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
         let entries: Vec<_> = zip.file_names().map(String::from).collect();
         assert!(entries.iter().all(|n| !n.contains("//")), "{:?}", entries);
         assert!(entries.contains(&"3311/addons/x.pak".to_string()));
+    }
+
+    #[test]
+    fn export_reports_progress_up_to_every_byte() {
+        let m = scratch("export-progress");
+        let out = scratch("export-progress-out").join("cs.zip");
+        cs_pack(&m);
+        put(&m, "CS/3311/big.pak", &vec![7u8; 3 * 1024 * 1024]);
+        let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
+        let mut events = Vec::new();
+        write_pack_zip(&out, &json, &folders, "CS", &mut |p| events.push(p)).unwrap();
+
+        let last = events.last().unwrap();
+        assert!(events.iter().all(|p| p.stage == "exporting" && p.pack_id == "CS"));
+        assert_eq!((last.done, last.total), (3, 3));
+        assert_eq!((last.overall_done, last.overall_total), (3 * 1024 * 1024 + 2, 3 * 1024 * 1024 + 2));
+        assert!(events.windows(2).all(|w| w[0].overall_done <= w[1].overall_done));
+    }
+
+    #[test]
+    fn export_op_key_matches_the_frontend() {
+        assert_eq!(export_op_key("pack:CS"), "CS");
+        assert_eq!(export_op_key("My preset"), "preset:My preset");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_fails_on_an_unreadable_file_and_leaves_no_zip() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = scratch("export-unreadable");
+        let out = scratch("export-unreadable-out").join("cs.zip");
+        cs_pack(&m);
+        let locked = m.join("CS/3311/a.pak");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_ok() {
+            return; // running as root, permissions are not enforced
+        }
+        let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
+        let err = write_pack_zip(&out, &json, &folders, "CS", &mut |_| {}).unwrap_err();
+        assert!(err.contains("a.pak"), "{}", err);
+        assert!(!out.exists());
     }
 
     #[test]
@@ -2875,7 +2977,7 @@ mod tests {
         let out = scratch("round-out").join("cs.zip");
         cs_pack(&m);
         let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", Some("1.6".into())).unwrap();
-        write_pack_zip(&out, &json, &folders).unwrap();
+        write_pack_zip(&out, &json, &folders, "CS", &mut |_| {}).unwrap();
 
         let m2 = scratch("round-mods2");
         let p2 = scratch("round-paks2");
