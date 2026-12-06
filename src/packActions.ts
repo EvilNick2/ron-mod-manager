@@ -338,6 +338,8 @@ export function progressLine(p: PackProgress): string {
       return `Extracting ${count}${file}`;
     case "installing":
       return "Installing";
+    case "exporting":
+      return `Exporting ${count}${file}`;
     default:
       return `Working ${count}`;
   }
@@ -514,6 +516,46 @@ export async function importArchive(archivePath: string): Promise<void> {
     }
   }
   if (imported.label) await checkPackUpdates();
+}
+
+// Matches export_op_key in vfs.rs
+const PRESET_PREFIX = "preset:";
+
+async function exportZip(key: string, label: string, presetName: string, fileName: string, version?: string): Promise<void> {
+  try {
+    const savePath: string | null = await invoke("pick_export_path", { fileName });
+    if (!savePath) return;
+    if (store.inFlight[key]) {
+      await showAlert(`${label} is busy, try again when it finishes`);
+      return;
+    }
+    beginOp(key, label);
+    try {
+      await invoke("export_preset", { presetName, version, savePath });
+    } finally {
+      endOp(key);
+    }
+    await showAlert(`Exported ${label} to ${savePath}`);
+  } catch (e: any) {
+    console.error("Failed to export:", e);
+    await showAlert(`Failed to export ${label}: ${e}`);
+  }
+}
+
+export async function exportPackZip(pack: PackManifest): Promise<void> {
+  if (store.inFlight[pack.pack_id]) {
+    await showAlert(`${pack.name} is busy, try again when it finishes`);
+    return;
+  }
+  const version = await showPrompt("Version for this export:", pack.version ?? "");
+  if (version === null) return;
+  const versionNumber = version.trim();
+  const fileName = versionNumber ? `${pack.name} ${versionNumber}` : pack.name;
+  await exportZip(pack.pack_id, pack.name, `pack:${pack.pack_id}`, fileName, versionNumber || undefined);
+}
+
+export async function exportPresetZip(name: string): Promise<void> {
+  await exportZip(PRESET_PREFIX + name, name, name, name);
 }
 
 let updateCheckSeq = 0;
