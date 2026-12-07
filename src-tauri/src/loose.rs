@@ -597,12 +597,94 @@ pub async fn restore_all_game_files(app_handle: tauri::AppHandle) -> Result<Rest
     tauri::async_runtime::spawn_blocking(move || restore_all(&mods_dir, &paks_dir)).await.map_err(|e| e.to_string())
 }
 
-/// Guessed rules for a mod's loose files, for the user to confirm or change
+/// A folder of the mod that holds loose files, itself or below it
+#[derive(Serialize, Debug, PartialEq)]
+pub struct LooseFolder {
+    pub path: String,
+    pub files: usize,
+}
+
+#[derive(Serialize, Debug)]
+pub struct DeploySetup {
+    pub folders: Vec<LooseFolder>,
+    pub rules: Vec<DeployRule>,
+    pub guesses: Vec<DeployRule>,
+}
+
+/// Every folder a rule could start from, with how many loose files sit at or below it
+fn loose_folders(mod_dir: &Path) -> Vec<LooseFolder> {
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for file in loose_files(mod_dir) {
+        let Some(rel) = file.parent().and_then(|p| p.strip_prefix(mod_dir).ok()) else { continue };
+        let parts = components(rel);
+        for i in 1..=parts.len() {
+            *counts.entry(parts[..i].join("/")).or_default() += 1;
+        }
+    }
+    counts.into_iter().map(|(path, files)| LooseFolder { path, files }).collect()
+}
+
+fn setup_for(mod_dir: &Path, game_root: &Path) -> DeploySetup {
+    DeploySetup { folders: loose_folders(mod_dir), rules: mod_rules(mod_dir), guesses: guess_rules(mod_dir, game_root) }
+}
+
 #[tauri::command]
-pub fn guess_deploy_rules(app_handle: tauri::AppHandle, key: String) -> Result<Vec<DeployRule>, String> {
+pub fn deploy_setup(app_handle: tauri::AppHandle, key: String) -> Result<DeploySetup, String> {
     let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
     let mod_dir = crate::packs::resolve_key(&mods_dir, &key)?;
-    Ok(guess_rules(&mod_dir, &crate::vfs::get_game_root(&app_handle)?))
+    Ok(setup_for(&mod_dir, &crate::vfs::get_game_root(&app_handle)?))
+}
+
+fn write_rules(mod_dir: &Path, rules: &[DeployRule]) -> Result<(), String> {
+    let path = mod_dir.join("metadata.json");
+    let mut meta: serde_json::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let obj = meta.as_object_mut().ok_or("metadata.json is not an object")?;
+    if rules.is_empty() {
+        obj.remove("deploy");
+    } else {
+        obj.insert("deploy".to_string(), serde_json::to_value(rules).map_err(|e| e.to_string())?);
+    }
+    fs::write(&path, serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Could not write {}: {}", path.display(), e))
+}
+
+/// Saves the rules, and for a mod that has its files placed, places them again by the new rules.
+/// When the new rules cannot be placed the old ones are kept and placed back.
+pub(crate) fn save_rules(mods_dir: &Path, paks_dir: &Path, key: &str, rules: &[DeployRule]) -> Result<(), String> {
+    crate::packs::ensure_editable(mods_dir, key)?;
+    let mod_dir = crate::packs::resolve_key(mods_dir, key)?;
+    let files = loose_files(&mod_dir);
+    for rule in rules {
+        let (from, _) = check_rule(rule)?;
+        if !files.iter().any(|f| f.starts_with(mod_dir.join(&from))) {
+            return Err(format!("{} has no game files in it", rule.from));
+        }
+    }
+    let old = mod_rules(&mod_dir);
+    let placed = is_deployed(mods_dir, key);
+    if placed {
+        undeploy(mods_dir, key)?;
+    }
+    write_rules(&mod_dir, rules)?;
+    if placed {
+        if let Err(e) = deploy(mods_dir, paks_dir, key, &mod_dir) {
+            write_rules(&mod_dir, &old)?;
+            let _ = deploy(mods_dir, paks_dir, key, &mod_dir);
+            return Err(e);
+        }
+    }
+    crate::packs::mark_dirty(mods_dir, key);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_deploy_rules(app_handle: tauri::AppHandle, key: String, rules: Vec<DeployRule>) -> Result<(), String> {
+    let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
+    let paks_dir = crate::vfs::get_paks_dir(&app_handle)?;
+    tauri::async_runtime::spawn_blocking(move || save_rules(&mods_dir, &paks_dir, &key, &rules)).await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -932,6 +1014,58 @@ mod tests {
         assert!(game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/a.ogg").exists());
         drop(busy);
         assert_eq!(restore_all(&mods, &paks).turned_off, ["Judge P/183"]);
+    }
+
+    #[test]
+    fn setup_lists_folders_with_counts_and_guesses() {
+        let (mods, game, _paks) = setup("setup-list");
+        let dir = judge(&mods, "183", "x");
+        write_rules(&dir, &[]).unwrap();
+        let s = setup_for(&dir, &game);
+        assert_eq!(s.folders, [
+            LooseFolder { path: "AUSSIE".into(), files: 2 },
+            LooseFolder { path: "AUSSIE/SWATJudge".into(), files: 2 },
+            LooseFolder { path: "AUSSIE/SWATJudge/sub".into(), files: 1 },
+        ]);
+        assert!(s.rules.is_empty());
+        assert_eq!(s.guesses, [rule("AUSSIE/SWATJudge", "ReadyOrNot/Content/VO_MOD/SWATJudge")]);
+    }
+
+    #[test]
+    fn saving_rules_on_a_placed_mod_moves_its_files() {
+        let (mods, game, paks) = setup("save-rules");
+        let dir = judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        crate::vfs::enable_key(&mods, &paks, "183").unwrap();
+        save_rules(&mods, &paks, "183", &[rule("AUSSIE/SWATJudge", "ReadyOrNot/Content/VO_MOD/SWATAlpha")]).unwrap();
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD/SWATJudge").exists());
+        assert!(game.join("ReadyOrNot/Content/VO_MOD/SWATAlpha/a.ogg").exists());
+        assert_eq!(mod_rules(&dir), [rule("AUSSIE/SWATJudge", "ReadyOrNot/Content/VO_MOD/SWATAlpha")]);
+    }
+
+    #[test]
+    fn rules_that_cannot_be_placed_keep_the_old_ones() {
+        let (mods, game, paks) = setup("save-rules-bad");
+        let dir = judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        let other = judge(&mods, "184", "ReadyOrNot/Content/VO_MOD/SWATAlpha");
+        crate::vfs::enable_key(&mods, &paks, "183").unwrap();
+        crate::vfs::enable_key(&mods, &paks, "184").unwrap();
+        let err = save_rules(&mods, &paks, "183", &[rule("AUSSIE/SWATJudge", "ReadyOrNot/Content/VO_MOD/SWATAlpha")]).unwrap_err();
+        assert!(err.contains("Judge 184"), "{err}");
+        assert_eq!(mod_rules(&dir), [rule("AUSSIE/SWATJudge", "ReadyOrNot/Content/VO_MOD/SWATJudge")]);
+        assert!(game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/a.ogg").exists());
+        assert!(save_rules(&mods, &paks, "183", &[rule("Nope", "ReadyOrNot/Content/X")]).is_err());
+        assert!(save_rules(&mods, &paks, "183", &[rule("AUSSIE/SWATJudge", "../x")]).is_err());
+        let _ = other;
+    }
+
+    #[test]
+    fn rules_cannot_be_set_on_a_linked_pack() {
+        let (mods, _game, paks) = setup("save-rules-linked");
+        judge(&mods, "P/183", "x");
+        crate::packs::write_manifest(&mods.join("P"), &crate::packs::PackManifest {
+            pack_id: "P".into(), name: "P".into(), mod_ids: vec!["183".into()],
+            source: Some(crate::packs::PackSource { kind: "server".into(), ..Default::default() }), ..Default::default() }).unwrap();
+        assert!(save_rules(&mods, &paks, "P/183", &[]).is_err());
     }
 
     #[test]

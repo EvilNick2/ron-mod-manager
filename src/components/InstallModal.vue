@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Archive, FileArchive, FolderOpen, Puzzle, Trash2, Plus } from 'lucide-vue-next';
+import DeployRulesEditor from "./DeployRulesEditor.vue";
 
 const nexusInput = ref("");
 // Voice lines being converted to .ogg during an install, which can take a while for big voice packs
@@ -30,6 +31,17 @@ const fileSetTo = ref("");
 const fileBusy = ref(false);
 const postInstallMod = computed(() => store.mods.find((m: any) => m.id === store.postInstallModId));
 const fileGroups = computed(() => groupFiles(fileChoices.value ?? []));
+// Game files step: shown once for a mod with loose files and no rules, until saved or skipped
+const rulesStepDone = ref(false);
+const needsRules = computed(() => {
+  const mod = postInstallMod.value;
+  return !rulesStepDone.value && !!mod?.loose_count && !mod?.deploy?.length;
+});
+
+async function rulesSaved() {
+  rulesStepDone.value = true;
+  await refreshMods();
+}
 
 async function askForFileIfUnmatched() {
   const mod = postInstallMod.value;
@@ -64,6 +76,7 @@ async function pickInstalledFile(event: Event) {
 function resetFilePrompt() {
   fileChoices.value = null;
   fileSetTo.value = "";
+  rulesStepDone.value = false;
 }
 const editablePacks = computed(() => store.packs.filter((p) => !p.source));
 
@@ -231,6 +244,15 @@ async function browseForArchive() {
         <span class="file-hint">The archive name did not match a file on Nexus. Skip this to set it later from the mod's details.</span>
       </div>
       <p v-else-if="fileSetTo" class="file-hint">File set to {{ fileSetTo }}.</p>
+
+      <div v-if="needsRules" class="input-group">
+        <label>Game files</label>
+        <p class="file-hint" style="margin: 0 0 0.6rem;">
+          This mod has {{ postInstallMod?.loose_count }} files that go in the game folder rather than Paks. Check where they go.
+          Skip this to set it up later from the mod's details.
+        </p>
+        <DeployRulesEditor :mod-key="postInstallMod.id" @saved="rulesSaved" @cancel="rulesStepDone = true" />
+      </div>
       
       <div class="addons-post-list" v-if="postInstallAddons.length">
         <div v-for="fname in postInstallAddons" :key="fname" class="addon-post-row">

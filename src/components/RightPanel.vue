@@ -5,7 +5,8 @@ import { addonDisplayName, addonFileLabel, categoryNote, copyLabel, fileChoiceLa
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
 import { ref, computed, watch } from "vue";
-import { ExternalLink, Download, PackageSearch, X, Plus, Puzzle, Trash2, Pencil } from 'lucide-vue-next';
+import { ExternalLink, Download, PackageSearch, X, Plus, Puzzle, Trash2, Pencil, FolderTree } from 'lucide-vue-next';
+import DeployRulesEditor from "./DeployRulesEditor.vue";
 import PackDetails from './PackDetails.vue';
 
 const isToggling = ref(false);
@@ -88,6 +89,14 @@ const alsoIn = computed(() => {
   return store.mods.filter((m: any) => m.nexus_mod_id === sel.nexus_mod_id && m.id !== sel.id);
 });
 
+const editingRules = ref(false);
+
+async function rulesSaved() {
+  editingRules.value = false;
+  const id = store.selectedMod?.id;
+  if (id) await reselect(id);
+}
+
 const fileChoices = ref<NexusFile[] | null>(null);
 const fileBusy = ref(false);
 // The addon the file picker is for, null for the mod's own file
@@ -99,7 +108,7 @@ const canSetFile = computed(() => {
   return !!mod && !mod.is_online && mod.nexus_mod_id != null && !(mod.pack && isLinked(mod.pack.pack_id));
 });
 
-watch(() => store.selectedMod?.id, () => { fileChoices.value = null; pickerAddon.value = null; });
+watch(() => store.selectedMod?.id, () => { fileChoices.value = null; pickerAddon.value = null; editingRules.value = false; });
 
 const installedFileText = computed(() => {
   const mod = store.selectedMod;
@@ -354,6 +363,28 @@ const cleanDescription = computed(() => {
       >
         Remove from modpack
       </button>
+
+      <div v-if="!store.selectedMod.is_online && store.selectedMod.loose_count" class="game-files-section">
+        <div class="game-files-header">
+          <FolderTree :size="15" color="#facc15" />
+          <span>Game files</span>
+          <span class="game-files-count">{{ store.selectedMod.loose_count }}</span>
+        </div>
+        <DeployRulesEditor v-if="editingRules" :mod-key="store.selectedMod.id" @saved="rulesSaved" @cancel="editingRules = false" />
+        <template v-else>
+          <p v-if="!store.selectedMod.deploy?.length" class="game-files-unset">
+            Not set up. These files go in the game folder, not Paks, and do nothing until you say where.
+          </p>
+          <div v-for="r in store.selectedMod.deploy" :key="r.from" class="game-files-rule" :title="`${r.from} to ${r.to}`">
+            <span class="rule-from">{{ r.from }}</span>
+            <span class="rule-arrow">to</span>
+            <span class="rule-to-path">{{ r.to }}</span>
+          </div>
+          <button v-if="!locked" class="add-addon-btn" @click="editingRules = true">
+            {{ store.selectedMod.deploy?.length ? "Change where they go" : "Set up game files" }}
+          </button>
+        </template>
+      </div>
 
       <div v-if="!store.selectedMod.is_online" class="addons-section">
         <div class="addons-header" @click="isAddonsExpanded = !isAddonsExpanded">
@@ -797,6 +828,60 @@ const cleanDescription = computed(() => {
 .addon-enabled .addon-dot {
   background: #22c55e;
   box-shadow: 0 0 8px rgba(34, 197, 94, 0.6);
+}
+
+.game-files-section {
+  margin-top: 1.25rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.game-files-header {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.game-files-count {
+  margin-left: auto;
+  font-size: 0.75rem;
+  color: var(--text-main);
+}
+
+.game-files-unset {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #facc15;
+}
+
+.game-files-rule {
+  display: flex;
+  flex-direction: column;
+  font-size: 0.8rem;
+  padding: 0.4rem 0.5rem;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.rule-from,
+.rule-to-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rule-arrow {
+  font-size: 0.7rem;
+  color: var(--text-muted);
 }
 
 .addon-text {
