@@ -606,6 +606,58 @@ pub async fn set_mod_file(app_handle: tauri::AppHandle, key: String, file_id: u6
     record_mod_file(&mods_dir, &key, file)
 }
 
+/// Records the file for a mod with no file recorded when sole_main_file is sure of it. False when it is not, or the pack is busy.
+fn auto_record_file(mods_dir: &Path, m: &ModInfo, files: &[crate::api::NexusFile]) -> bool {
+    let Some(file) = crate::api::sole_main_file(files, &m.version) else { return false };
+    let _op = match crate::packs::parse_key(&m.id) {
+        Ok(crate::packs::KeyKind::Pack { pack_id, .. }) => match OpGuard::begin(&mods_dir.join(pack_id), OpKind::Local) {
+            Some(op) => Some(op),
+            None => return false,
+        },
+        _ => None,
+    };
+    record_mod_file(mods_dir, &m.id, file).is_ok()
+}
+
+// Mods already looked up this session, so each refresh does not ask Nexus about them again
+static FILE_LOOKUPS: std::sync::Mutex<Option<std::collections::BTreeSet<(PathBuf, String)>>> = std::sync::Mutex::new(None);
+static FILLING_FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the file of every editable mod with none recorded when there is only one it can be. Returns how many were set.
+#[tauri::command]
+pub async fn fill_unknown_mod_files(app_handle: tauri::AppHandle) -> Result<usize, String> {
+    use std::sync::atomic::Ordering;
+    if crate::config::get_api_key()?.is_none() || FILLING_FILES.swap(true, Ordering::SeqCst) {
+        return Ok(0);
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            FILLING_FILES.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _done = Done;
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let mut set = 0;
+    for m in scan_dir(&mods_dir) {
+        let Some(nexus_id) = m.nexus_mod_id else { continue };
+        if m.installed_file.is_some() || m.version.is_empty() || ensure_editable(&mods_dir, &m.id).is_err() {
+            continue;
+        }
+        let first_look = FILE_LOOKUPS.lock().unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert((mods_dir.clone(), m.id.clone()));
+        if !first_look {
+            continue;
+        }
+        match crate::api::fetch_mod_files("readyornot", nexus_id).await {
+            Ok(files) => set += auto_record_file(&mods_dir, &m, &files) as usize,
+            Err(e) => println!("[FILES] Could not list files for {}: {}", m.id, e),
+        }
+    }
+    Ok(set)
+}
+
 /// Records which Nexus file the mod's files came from, or forgets it when that is not known
 fn set_installed_file(mod_dir: &Path, file: Option<&crate::api::NexusFile>) {
     let metadata_path = mod_dir.join("metadata.json");
@@ -3458,6 +3510,45 @@ mod tests {
         record_mod_file(&m, "CS/3063", &atak).unwrap();
         assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["installed_file"]["file_id"], 7);
         assert!(read_manifest(&m.join("CS")).unwrap().published.unwrap().dirty);
+    }
+
+    fn vests(m: &Path, version: &str) -> ModInfo {
+        scan_dir(m).into_iter().find(|x| x.id == "CS/3063").map(|mut x| { x.version = version.into(); x }).unwrap()
+    }
+
+    fn one_main(version: &str) -> Vec<crate::api::NexusFile> {
+        vec![crate::api::NexusFile {
+            file_id: 5, name: "Vests".into(), version: Some(version.into()), category: Some("MAIN".into()),
+            file_name: "Vests-3063-4-1.zip".into(), uploaded_timestamp: 1,
+        }]
+    }
+
+    fn own_pack(name: &str) -> PathBuf {
+        use crate::packs::{write_manifest, PackManifest, Published};
+        let m = scratch(name);
+        put(&m, "CS/3063/metadata.json", br#"{"name": "Vests", "version": "4", "mod_id": 3063}"#);
+        write_manifest(&m.join("CS"), &PackManifest {
+            pack_id: "CS".into(), name: "Casual Shitters".into(), mod_ids: vec!["3063".into()],
+            published: Some(Published { server: Some("https://packs.example".into()), dirty: false }),
+            ..Default::default() }).unwrap();
+        m
+    }
+
+    #[test]
+    fn the_only_main_file_is_recorded_on_its_own() {
+        let m = own_pack("auto-file");
+        assert!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")));
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["installed_file"]["file_id"], 5);
+        assert!(crate::packs::read_manifest(&m.join("CS")).unwrap().published.unwrap().dirty);
+    }
+
+    #[test]
+    fn no_file_is_recorded_for_an_older_install_or_a_busy_pack() {
+        let m = own_pack("auto-file-skip");
+        assert!(!auto_record_file(&m, &vests(&m, "3"), &one_main("4")));
+        let _busy = OpGuard::begin(&m.join("CS"), OpKind::Download).unwrap();
+        assert!(!auto_record_file(&m, &vests(&m, "4"), &one_main("4")));
+        assert!(read_json(&m.join("CS/3063/metadata.json")).get("installed_file").is_none());
     }
 
     #[test]

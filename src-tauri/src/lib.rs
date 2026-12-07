@@ -106,6 +106,7 @@ pub fn run() {
             vfs::refresh_installed_mod_updates,
             vfs::install_mod_archive,
             vfs::set_mod_file,
+            vfs::fill_unknown_mod_files,
             api::list_mod_files,
             vfs::toggle_mod,
             vfs::pick_mod_archive,

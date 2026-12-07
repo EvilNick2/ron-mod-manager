@@ -106,6 +106,21 @@ pub(crate) fn sort_for_picker(mut files: Vec<NexusFile>) -> Vec<NexusFile> {
     files
 }
 
+fn same_version(a: &str, b: &str) -> bool {
+    let bare = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase();
+    !bare(a).is_empty() && bare(a) == bare(b)
+}
+
+/// The file a mod installed before files were recorded most likely came from: the only MAIN file, when it is the installed version
+pub(crate) fn sole_main_file<'a>(files: &'a [NexusFile], installed_version: &str) -> Option<&'a NexusFile> {
+    let mut main = files.iter().filter(|f| f.category.as_deref() == Some("MAIN"));
+    let only = main.next()?;
+    if main.next().is_some() {
+        return None;
+    }
+    same_version(only.version.as_deref()?, installed_version).then_some(only)
+}
+
 #[tauri::command]
 pub async fn list_mod_files(mod_id: u32) -> Result<Vec<NexusFile>, String> {
     Ok(sort_for_picker(fetch_mod_files("readyornot", mod_id).await?))
@@ -435,7 +450,7 @@ mod browser_url_tests {
 
 #[cfg(test)]
 mod nexus_file_tests {
-    use super::{match_file, parse_mod_files, NexusFile};
+    use super::{match_file, parse_mod_files, sole_main_file, NexusFile};
 
     fn files() -> Vec<NexusFile> {
         let json: serde_json::Value = serde_json::from_str(include_str!("../testdata/nexus_files_3063.json")).unwrap();
@@ -477,6 +492,28 @@ mod nexus_file_tests {
         assert!(sorted[first_old..].iter().all(|f| old_kinds.contains(&f.category.as_deref())));
         let old: Vec<_> = sorted[first_old..].iter().map(|f| f.uploaded_timestamp).collect();
         assert!(old.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    fn file(id: u64, category: &str, version: &str) -> NexusFile {
+        NexusFile {
+            file_id: id, name: format!("File {}", id), version: Some(version.into()), category: Some(category.into()),
+            file_name: format!("file-{}.zip", id), uploaded_timestamp: id,
+        }
+    }
+
+    #[test]
+    fn the_only_main_file_at_the_installed_version_is_picked() {
+        let files = [file(1, "ARCHIVED", "3"), file(2, "MAIN", "v4"), file(3, "OPTIONAL", "4")];
+        assert_eq!(sole_main_file(&files, "4").map(|f| f.file_id), Some(2));
+    }
+
+    #[test]
+    fn no_file_is_picked_when_it_is_not_certain() {
+        let one_main = [file(1, "ARCHIVED", "3"), file(2, "MAIN", "4")];
+        assert!(sole_main_file(&one_main, "3").is_none(), "an older install");
+        assert!(sole_main_file(&one_main, "").is_none(), "no installed version");
+        assert!(sole_main_file(&[file(1, "OPTIONAL", "4")], "4").is_none(), "no main file");
+        assert!(sole_main_file(&files(), "10").is_none(), "two main files");
     }
 
     #[test]

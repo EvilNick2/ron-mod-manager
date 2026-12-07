@@ -392,6 +392,9 @@ async function refreshMods(checkForUpdates = true) {
     if (checkForUpdates) {
       await invoke("refresh_installed_mod_updates");
       await rescanMods();
+      invoke<number>("fill_unknown_mod_files")
+        .then((set) => (set > 0 ? rescanMods() : undefined))
+        .catch((e) => console.error("Failed to fill in mod files:", e));
     }
     if (store.currentMode === 'Online') {
       store.onlineMods = [];
