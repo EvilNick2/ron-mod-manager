@@ -858,6 +858,17 @@ mod tests {
     }
 
     #[test]
+    fn game_files_and_their_rules_are_part_of_a_mod() {
+        let pack_dir = pack_fixture("loose-hash", &base_mods());
+        let before = local(&pack_dir)[0].hash.clone();
+        fs::create_dir_all(pack_dir.join("3063/VO/SWATJudge")).unwrap();
+        fs::write(pack_dir.join("3063/VO/SWATJudge/a.ogg"), "voice").unwrap();
+        let mods = local(&pack_dir);
+        assert!(mods[0].files.iter().any(|f| f.path == "VO/SWATJudge/a.ogg" && f.sha256 == sha("voice")));
+        assert_ne!(mods[0].hash, before);
+    }
+
+    #[test]
     fn first_publish_creates_the_pack() {
         let pack_dir = pack_fixture("first", &base_mods());
         fs::write(pack_dir.join("3063/thumbnail.jpg"), "jpg").unwrap();

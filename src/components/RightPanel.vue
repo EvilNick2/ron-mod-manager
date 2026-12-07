@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { store } from "../store";
-import { refreshMods, isLinked } from "../packActions";
+import { refreshMods, isLinked, allowProgramFiles } from "../packActions";
 import { addonDisplayName, addonFileLabel, categoryNote, copyLabel, fileChoiceLabel, fileLabel, groupFiles, type NexusFile } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
@@ -23,6 +23,7 @@ async function toggleActiveMod() {
   const newState = !store.selectedMod.enabled;
   
   try {
+    if (newState && !(await allowProgramFiles(store.selectedMod))) return;
     await invoke("toggle_mod", { modId: id, enable: newState });
     await reselect(id);
   } catch (e: any) {

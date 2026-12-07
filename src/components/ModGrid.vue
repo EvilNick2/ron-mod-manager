@@ -4,7 +4,7 @@ import { sectionMods, LOOSE_ID, type Section } from "../modSections";
 import { fileLabel, fileMissing, missingFileNote, needsSetup, placesNothing } from "../modFiles";
 import {
   applyPack, refreshMods as rescanMods, publishPack, copyInviteLink, progressLine, checkPackUpdates, updatePack,
-  updateStatusLine, isLinked, canPublish
+  updateStatusLine, isLinked, canPublish, allowProgramFiles
 } from "../packActions";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
@@ -174,6 +174,7 @@ async function setSectionEnabled(section: Section, enable: boolean) {
         if (!mod.enabled) skipped.push(mod.name);
         continue;
       }
+      if (enable && !mod.enabled && !(await allowProgramFiles(mod))) continue;
       await invoke("toggle_mod", { modId: mod.id, enable });
     }
   } catch (e: any) {
@@ -333,6 +334,7 @@ function selectMod(mod: any) {
 async function toggleModRightClick(mod: any) {
   try {
     const newState = !mod.enabled;
+    if (newState && !(await allowProgramFiles(mod))) return;
     await invoke("toggle_mod", { modId: mod.id, enable: newState });
     mod.enabled = newState;
   } catch (e: any) {

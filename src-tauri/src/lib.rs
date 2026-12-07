@@ -114,6 +114,8 @@ pub fn run() {
             vfs::set_addon_file,
             loose::deploy_setup,
             loose::set_deploy_rules,
+            loose::program_files_to_allow,
+            loose::allow_program_files,
             loose::game_file_backups,
             loose::restore_all_game_files,
             api::list_mod_files,

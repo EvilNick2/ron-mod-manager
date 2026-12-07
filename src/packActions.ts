@@ -100,6 +100,12 @@ export async function applyPack(stale: PackManifest): Promise<void> {
   if (!pack) throw new Error(`Modpack ${stale.name} is no longer installed`);
   const name = `pack:${pack.pack_id}`;
   const modIds = pack.mod_ids.map((id) => `${pack.pack_id}/${id}`);
+  for (const key of modIds) {
+    const mod = store.mods.find((m: any) => m.id === key);
+    if (!(await allowProgramFiles({ id: key, name: mod?.name ?? key }))) {
+      throw new Error(`Not applied, the program files of ${mod?.name ?? key} were not allowed`);
+    }
+  }
   await invoke("apply_preset", { name, modIds });
   store.activePresetName = name;
   await refreshMods();
@@ -984,4 +990,16 @@ export async function forkPack(pack: PackManifest): Promise<void> {
     await refreshMods().catch((e) => console.error("Failed to refresh mods:", e));
   }
   if (failed !== null) await showAlert(`Failed to ${verb.toLowerCase()}: ` + failed.error);
+}
+
+// Program files (dlls, anything into Binaries) a pack mod would place need the user's yes first
+export async function allowProgramFiles(mod: { id: string; name: string }): Promise<boolean> {
+  const files: string[] = await invoke("program_files_to_allow", { key: mod.id });
+  if (!files.length) return true;
+  const ok = await showConfirm(
+    `${mod.name} places program files in the game folder. These can run code on your computer, so only allow them if you trust whoever made the pack.\n\n${files.join("\n")}`,
+    { title: "Allow program files?", danger: true, confirmLabel: "Allow and turn on" },
+  );
+  if (ok) await invoke("allow_program_files", { key: mod.id });
+  return ok;
 }

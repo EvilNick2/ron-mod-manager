@@ -360,6 +360,67 @@ fn planned(mod_dir: &Path, game_root: &Path, rules: &[DeployRule]) -> Result<Vec
     Ok(out)
 }
 
+const APPROVALS: &str = ".program-files";
+const PROGRAM_EXTENSIONS: [&str; 8] = ["dll", "exe", "asi", "so", "bat", "cmd", "ps1", "vbs"];
+
+// A file the game or Windows could run, by extension or by going into a Binaries folder
+fn is_program_file(game_rel: &Path) -> bool {
+    let ext = game_rel.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    PROGRAM_EXTENSIONS.contains(&ext.as_str())
+        || game_rel.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("binaries"))
+}
+
+fn approvals_path(mods_dir: &Path, key: &str) -> PathBuf {
+    mods_dir.join(APPROVALS).join(format!("{}.json", key.replace('/', ".")))
+}
+
+/// (game relative path, sha256 of the mod file) for each program file the mod places
+fn program_files(mod_dir: &Path, game_root: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (src, dst) in planned(mod_dir, game_root, &mod_rules(mod_dir))? {
+        let rel = dst.strip_prefix(game_root).unwrap_or(&dst);
+        if is_program_file(rel) {
+            out.push((rel.to_string_lossy().replace('\\', "/"), crate::hashing::sha256_file(&src)?));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Program files a pack mod places that the user has not allowed, as they are now. A mod the user
+/// set up themselves needs no allowing, a pack's rules and files are someone else's.
+pub(crate) fn unapproved_program_files(mods_dir: &Path, key: &str, mod_dir: &Path, game_root: &Path) -> Result<Vec<String>, String> {
+    if !matches!(crate::packs::parse_key(key), Ok(crate::packs::KeyKind::Pack { .. })) {
+        return Ok(Vec::new());
+    }
+    let approved: Vec<(String, String)> = fs::read_to_string(approvals_path(mods_dir, key))
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .unwrap_or_default();
+    Ok(program_files(mod_dir, game_root)?.into_iter().filter(|f| !approved.contains(f)).map(|(p, _)| p).collect())
+}
+
+pub(crate) fn approve_program_files(mods_dir: &Path, key: &str, mod_dir: &Path, game_root: &Path) -> Result<(), String> {
+    let path = approvals_path(mods_dir, key);
+    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let files = program_files(mod_dir, game_root)?;
+    fs::write(&path, serde_json::to_string_pretty(&files).map_err(|e| e.to_string())?).map_err(|e| format!("Could not save the allowed files: {}", e))
+}
+
+#[tauri::command]
+pub fn program_files_to_allow(app_handle: tauri::AppHandle, key: String) -> Result<Vec<String>, String> {
+    let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
+    let mod_dir = crate::packs::resolve_key(&mods_dir, &key)?;
+    unapproved_program_files(&mods_dir, &key, &mod_dir, &crate::vfs::get_game_root(&app_handle)?)
+}
+
+#[tauri::command]
+pub fn allow_program_files(app_handle: tauri::AppHandle, key: String) -> Result<(), String> {
+    let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
+    let mod_dir = crate::packs::resolve_key(&mods_dir, &key)?;
+    approve_program_files(&mods_dir, &key, &mod_dir, &crate::vfs::get_game_root(&app_handle)?)
+}
+
 fn mod_name(mods_dir: &Path, key: &str) -> String {
     crate::packs::resolve_key(mods_dir, key)
         .ok()
@@ -377,6 +438,14 @@ pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path
     }
     let game_root = game_root_for(paks_dir).ok_or("The game folder is not set, so game files cannot be placed")?;
     let plan = planned(mod_dir, &game_root, &rules)?;
+    let unapproved = unapproved_program_files(mods_dir, key, mod_dir, &game_root)?;
+    if !unapproved.is_empty() {
+        return Err(format!(
+            "{} places program files in the game that you have not allowed: {}. Turn it on from its card to review them.",
+            mod_name(mods_dir, key),
+            unapproved.join(", ")
+        ));
+    }
     let others = all_records(mods_dir);
     let mut replaced = Vec::new();
     for (_, dst) in &plan {
@@ -1066,6 +1135,60 @@ mod tests {
             pack_id: "P".into(), name: "P".into(), mod_ids: vec!["183".into()],
             source: Some(crate::packs::PackSource { kind: "server".into(), ..Default::default() }), ..Default::default() }).unwrap();
         assert!(save_rules(&mods, &paks, "P/183", &[]).is_err());
+    }
+
+    fn pack_with(mods: &Path, files: &[(&str, &[u8])], rules: serde_json::Value) -> PathBuf {
+        let dir = mods.join("P/77");
+        for (rel, bytes) in files {
+            put(&dir, rel, bytes);
+        }
+        fs::write(dir.join("metadata.json"), serde_json::json!({"name": "Tool", "deploy": rules}).to_string()).unwrap();
+        crate::packs::write_manifest(&mods.join("P"), &crate::packs::PackManifest {
+            pack_id: "P".into(), name: "P".into(), mod_ids: vec!["77".into()], ..Default::default() }).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_pack_mod_placing_a_dll_waits_for_the_user() {
+        let (mods, game, paks) = setup("program-files");
+        let dir = pack_with(&mods, &[("Win64/hook.dll", b"v1"), ("Win64/hook.ini", b"cfg")],
+            serde_json::json!([{"from": "Win64", "to": "ReadyOrNot/Binaries/Win64"}]));
+        let err = crate::vfs::enable_key(&mods, &paks, "P/77").unwrap_err();
+        assert!(err.contains("ReadyOrNot/Binaries/Win64/hook.dll") && err.contains("hook.ini"), "{err}");
+        assert!(!game.join("ReadyOrNot/Binaries").exists());
+
+        approve_program_files(&mods, "P/77", &dir, &game).unwrap();
+        assert!(unapproved_program_files(&mods, "P/77", &dir, &game).unwrap().is_empty());
+        crate::vfs::enable_key(&mods, &paks, "P/77").unwrap();
+        assert!(game.join("ReadyOrNot/Binaries/Win64/hook.dll").exists());
+
+        // A pack update that changes the dll asks again
+        crate::vfs::disable_key(&mods, &paks, "P/77").unwrap();
+        fs::write(dir.join("Win64/hook.dll"), b"v2").unwrap();
+        assert_eq!(unapproved_program_files(&mods, "P/77", &dir, &game).unwrap(), ["ReadyOrNot/Binaries/Win64/hook.dll"]);
+        assert!(crate::vfs::enable_key(&mods, &paks, "P/77").is_err());
+    }
+
+    #[test]
+    fn program_files_outside_packs_and_plain_files_in_packs_need_nothing() {
+        let (mods, game, paks) = setup("program-files-free");
+        put(&mods, "9/Win64/hook.dll", b"x");
+        fs::write(mods.join("9/metadata.json"), r#"{"deploy": [{"from": "Win64", "to": "ReadyOrNot/Binaries/Win64"}]}"#).unwrap();
+        crate::vfs::enable_key(&mods, &paks, "9").unwrap();
+        let dir = pack_with(&mods, &[("VO/a.ogg", b"x")], serde_json::json!([{"from": "VO", "to": "ReadyOrNot/Content/VO_MOD"}]));
+        assert!(unapproved_program_files(&mods, "P/77", &dir, &game).unwrap().is_empty());
+        crate::vfs::enable_key(&mods, &paks, "P/77").unwrap();
+    }
+
+    #[test]
+    fn a_pack_rule_pointing_outside_the_game_is_refused() {
+        let (mods, game, paks) = setup("pack-bad-rule");
+        for to in ["../outside", "/etc", "C:/Windows", "ReadyOrNot/Content/Paks", "ReadyOrNot\\..\\x"] {
+            pack_with(&mods, &[("VO/a.ogg", b"x")], serde_json::json!([{"from": "VO", "to": to}]));
+            let err = crate::vfs::enable_key(&mods, &paks, "P/77").unwrap_err();
+            assert!(err.contains("bad game path"), "{to}: {err}");
+        }
+        assert!(!game.parent().unwrap().join("outside").exists());
     }
 
     #[test]
