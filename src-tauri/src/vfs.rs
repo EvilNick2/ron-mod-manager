@@ -41,6 +41,9 @@ pub struct ModInfo {
     /// Paks, with their ucas and utoc, that go into Paks
     #[serde(default)]
     pub pak_count: usize,
+    /// Turned off at startup because a game update or file check changed its game files
+    #[serde(default)]
+    pub turned_off_by_game: bool,
 }
 
 const STAGING_PREFIXES: [&str; 3] = [".import-", ".fork-", ".deleting-"];
@@ -114,6 +117,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
         loose_count: crate::loose::loose_files(dir).len(),
         deploy: Vec::new(),
         pak_count: collect_deployables(dir).len(),
+        turned_off_by_game: false,
     };
 
     if let Ok(content) = fs::read_to_string(&metadata_path) {
@@ -180,7 +184,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
     info
 }
 
-fn scan_dir(mods_dir: &Path) -> Vec<ModInfo> {
+pub(crate) fn scan_dir(mods_dir: &Path) -> Vec<ModInfo> {
     let mut mods = Vec::new();
     let Ok(entries) = fs::read_dir(mods_dir) else {
         return mods;
@@ -210,6 +214,10 @@ fn scan_dir(mods_dir: &Path) -> Vec<ModInfo> {
         }
     }
 
+    let turned_off = crate::loose::turned_off_by_game(mods_dir);
+    for m in mods.iter_mut() {
+        m.turned_off_by_game = !m.enabled && turned_off.contains(&m.id);
+    }
     mods
 }
 
@@ -829,6 +837,7 @@ pub(crate) fn enable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<
     }
 
     set_enabled_flag(&mod_dir, true);
+    crate::loose::clear_turned_off(mods_dir, key);
     Ok(())
 }
 

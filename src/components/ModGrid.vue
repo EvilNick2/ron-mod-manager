@@ -520,6 +520,11 @@ async function refreshModsFromButton() {
                 class="needs-setup-flag"
                 :title="`${mod.loose_count} game files with nowhere set to go. Set them up in the mod's details.`"
               >Needs setup</span>
+              <span
+                v-if="mod.turned_off_by_game"
+                class="needs-setup-flag"
+                title="A game update or Steam file check replaced files this mod placed, so it was turned off. Turn it on again to place them back."
+              >Turned off by game update</span>
               <button
                 v-if="mod.update_available && !mod.pack"
                 class="update-available-banner"

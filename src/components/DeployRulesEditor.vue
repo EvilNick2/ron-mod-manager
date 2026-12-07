@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { computed, onMounted, ref } from "vue";
-import { Plus, Trash2 } from "lucide-vue-next";
+import { FolderOpen, Plus, Trash2 } from "lucide-vue-next";
 
 // Matches loose::DeployRule
 interface DeployRule {
@@ -49,6 +49,16 @@ function addRow() {
   rows.value.push({ from: folders.value[0]?.path ?? "", to: "" });
 }
 
+async function browse(row: DeployRule) {
+  error.value = "";
+  try {
+    const picked: string | null = await invoke("pick_game_subfolder", { start: row.to.trim() || null });
+    if (picked) row.to = picked;
+  } catch (e) {
+    error.value = String(e);
+  }
+}
+
 function removeRow(i: number) {
   rows.value.splice(i, 1);
 }
@@ -86,6 +96,7 @@ async function save() {
         <label class="rule-label">To the game folder</label>
         <div class="rule-to">
           <input v-model="row.to" class="rule-input" placeholder="ReadyOrNot/Content/VO_MOD/SWATJudge" spellcheck="false" />
+          <button class="rule-remove" title="Browse the game folder" @click="browse(row)"><FolderOpen :size="14" color="#3b82f6" /></button>
           <button class="rule-remove" title="Remove" @click="removeRow(i)"><Trash2 :size="14" color="#ef4444" /></button>
         </div>
       </div>

@@ -38,6 +38,9 @@ pub fn run() {
                 if rolled_back > 0 {
                     eprintln!("[LOOSE] Rolled back {} game files of an enable that did not finish", rolled_back);
                 }
+                if let Ok(paks_dir) = vfs::get_paks_dir(app.handle()) {
+                    loose::turn_off_changed(&mods_dir, &paks_dir);
+                }
                 let leftovers = vfs::leftover_staging(&mods_dir);
                 if !leftovers.is_empty() {
                     std::thread::spawn(move || vfs::remove_staging(&leftovers));
@@ -116,6 +119,7 @@ pub fn run() {
             loose::set_deploy_rules,
             loose::program_files_to_allow,
             loose::allow_program_files,
+            loose::pick_game_subfolder,
             loose::game_file_backups,
             loose::restore_all_game_files,
             api::list_mod_files,

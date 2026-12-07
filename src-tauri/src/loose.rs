@@ -591,6 +591,91 @@ fn sweep_where(mods_dir: &Path, undo: impl Fn(&Path) -> bool) -> usize {
     removed
 }
 
+const TURNED_OFF: &str = ".turned-off-by-game.json";
+
+/// Keys of mods turned off because the game changed the files they placed
+pub(crate) fn turned_off_by_game(mods_dir: &Path) -> Vec<String> {
+    fs::read_to_string(mods_dir.join(TURNED_OFF)).ok().and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default()
+}
+
+fn write_turned_off(mods_dir: &Path, keys: &[String]) {
+    let path = mods_dir.join(TURNED_OFF);
+    if keys.is_empty() {
+        let _ = fs::remove_file(path);
+    } else if let Ok(json) = serde_json::to_string_pretty(keys) {
+        let _ = fs::write(path, json);
+    }
+}
+
+pub(crate) fn clear_turned_off(mods_dir: &Path, key: &str) {
+    let mut keys = turned_off_by_game(mods_dir);
+    if keys.iter().any(|k| k == key) {
+        keys.retain(|k| k != key);
+        write_turned_off(mods_dir, &keys);
+    }
+}
+
+/// At startup, after `recover`: a mod that is on but whose placed files are no longer the ones
+/// the manager made had them replaced or removed by a game update or a Steam file check. It is
+/// turned off, which keeps the game's new files and puts back what it can, and marked so the
+/// card can say why. Returns the keys turned off.
+pub(crate) fn turn_off_changed(mods_dir: &Path, paks_dir: &Path) -> Vec<String> {
+    let mut turned_off = turned_off_by_game(mods_dir);
+    let mut now = Vec::new();
+    for (_, record) in all_records(mods_dir) {
+        if record.links.iter().all(|l| is_ours(l, mods_dir)) {
+            continue;
+        }
+        let key = record.key;
+        let on = crate::packs::resolve_key(mods_dir, &key).is_ok_and(|d| d.is_dir() && crate::vfs::flag_enabled(&d));
+        if !on {
+            continue;
+        }
+        match crate::vfs::disable_key(mods_dir, paks_dir, &key) {
+            Ok(()) => {
+                eprintln!("[LOOSE] {} turned off, the game changed its files", key);
+                if !turned_off.contains(&key) {
+                    turned_off.push(key.clone());
+                }
+                now.push(key);
+            }
+            Err(e) => eprintln!("[LOOSE] Could not turn off {}: {}", key, e),
+        }
+    }
+    write_turned_off(mods_dir, &turned_off);
+    now
+}
+
+/// Turns a folder picked in the game folder into the game relative path a rule takes
+pub(crate) fn game_relative(game_root: &Path, picked: &Path) -> Result<String, String> {
+    let root = fs::canonicalize(game_root).unwrap_or_else(|_| game_root.to_path_buf());
+    let picked = fs::canonicalize(picked).unwrap_or_else(|_| picked.to_path_buf());
+    let rel = picked.strip_prefix(&root).map_err(|_| "That folder is not inside the game folder".to_string())?;
+    if rel.as_os_str().is_empty() {
+        return Err("Pick a folder inside the game folder, not the game folder itself".to_string());
+    }
+    Ok(components(rel).join("/"))
+}
+
+#[tauri::command]
+pub async fn pick_game_subfolder(app_handle: tauri::AppHandle, start: Option<String>) -> Result<Option<String>, String> {
+    let root = crate::vfs::get_game_root(&app_handle)?;
+    // Opens at the deepest folder of the current value that exists, else at the game folder
+    let mut dir = start
+        .and_then(|s| crate::subscribe::safe_rel_path(&s).ok())
+        .map(|rel| root.join(rel))
+        .unwrap_or_else(|| root.clone());
+    while !dir.is_dir() && dir.starts_with(&root) && dir != root {
+        dir.pop();
+    }
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Choose where in the game folder these files go")
+        .set_directory(&dir)
+        .pick_folder()
+        .await;
+    picked.map(|p| game_relative(&root, p.path())).transpose()
+}
+
 fn backup_files(mods_dir: &Path) -> Vec<walkdir::DirEntry> {
     walkdir::WalkDir::new(mods_dir.join(BACKUPS))
         .into_iter()
@@ -1189,6 +1274,42 @@ mod tests {
             assert!(err.contains("bad game path"), "{to}: {err}");
         }
         assert!(!game.parent().unwrap().join("outside").exists());
+    }
+
+    #[test]
+    fn a_game_update_over_placed_files_turns_the_mod_off_and_marks_it() {
+        let (mods, game, paks) = setup("game-changed");
+        movie_mod(&mods);
+        judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        crate::vfs::enable_key(&mods, &paks, "50").unwrap();
+        crate::vfs::enable_key(&mods, &paks, "183").unwrap();
+        assert!(turn_off_changed(&mods, &paks).is_empty());
+
+        // The update writes its own intro over the link
+        let intro = game.join("ReadyOrNot/Content/Movies/intro.bk2");
+        fs::remove_file(&intro).unwrap();
+        fs::write(&intro, b"patched intro").unwrap();
+        assert_eq!(turn_off_changed(&mods, &paks), ["50"]);
+        assert_eq!(fs::read(&intro).unwrap(), b"patched intro");
+        assert!(!game.join("ReadyOrNot/Content/Movies/new.bk2").exists());
+        assert!(!crate::vfs::flag_enabled(&mods.join("50")) && !is_deployed(&mods, "50"));
+        assert!(crate::vfs::flag_enabled(&mods.join("183")));
+        let marked: Vec<_> = crate::vfs::scan_dir(&mods).into_iter().filter(|m| m.turned_off_by_game).map(|m| m.id).collect();
+        assert_eq!(marked, ["50"]);
+
+        // Turning it on again places it over the new file and clears the mark
+        crate::vfs::enable_key(&mods, &paks, "50").unwrap();
+        assert_eq!(fs::read(&intro).unwrap(), b"mod intro");
+        assert!(turned_off_by_game(&mods).is_empty());
+    }
+
+    #[test]
+    fn a_picked_folder_becomes_a_game_relative_path() {
+        let (_mods, game, _paks) = setup("pick-rel");
+        let vo = game.join("ReadyOrNot/Content/Movies");
+        assert_eq!(game_relative(&game, &vo).unwrap(), "ReadyOrNot/Content/Movies");
+        assert!(game_relative(&game, &game).unwrap_err().contains("not the game folder itself"));
+        assert!(game_relative(&game, game.parent().unwrap()).unwrap_err().contains("not inside"));
     }
 
     #[test]
