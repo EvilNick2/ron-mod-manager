@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { refreshMods } from "../packActions";
-import { copyLabel } from "../modFiles";
+import { copyLabel, fileChoiceLabel, fileLabel, groupFiles, type NexusFile } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
 import { computed, ref, watch } from "vue";
@@ -12,6 +12,47 @@ const isInstalling = ref(false);
 const errorMsg = ref("");
 const installPackId = ref("");
 const postInstallAddons = ref<string[]>([]);
+// The installed mod's files on Nexus, when its archive matched none of them
+const fileChoices = ref<NexusFile[] | null>(null);
+const fileSetTo = ref("");
+const fileBusy = ref(false);
+const postInstallMod = computed(() => store.mods.find((m: any) => m.id === store.postInstallModId));
+const fileGroups = computed(() => groupFiles(fileChoices.value ?? []));
+
+async function askForFileIfUnmatched() {
+  const mod = postInstallMod.value;
+  if (!mod || mod.installed_file || mod.nexus_mod_id == null) return;
+  try {
+    const files = await invoke("list_mod_files", { modId: mod.nexus_mod_id }) as NexusFile[];
+    if (store.postInstallModId === mod.id && files.length) fileChoices.value = files;
+  } catch (e) {
+    console.error("Could not list the mod's files:", e);
+  }
+}
+
+async function pickInstalledFile(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const mod = postInstallMod.value;
+  if (!mod || !select.value) return;
+  fileBusy.value = true;
+  errorMsg.value = "";
+  try {
+    await invoke("set_mod_file", { key: mod.id, fileId: Number(select.value) });
+    await refreshMods();
+    fileChoices.value = null;
+    const updated = postInstallMod.value;
+    fileSetTo.value = updated ? fileLabel(updated) || updated.installed_file?.name || "" : "";
+  } catch (e: any) {
+    errorMsg.value = "Could not set the file: " + e;
+  } finally {
+    fileBusy.value = false;
+  }
+}
+
+function resetFilePrompt() {
+  fileChoices.value = null;
+  fileSetTo.value = "";
+}
 const editablePacks = computed(() => store.packs.filter((p) => !p.source));
 
 watch(() => store.awaitingDropForId, (newId) => {
@@ -85,6 +126,8 @@ async function startInstall() {
     
     console.log("[InstallModal] Setting postInstallModId to:", postId);
     store.postInstallModId = postId;
+    resetFilePrompt();
+    askForFileIfUnmatched();
     installPackId.value = "";
     if (moveWarning) await showAlert(moveWarning);
     store.installingModPath = null;
@@ -100,6 +143,7 @@ async function startInstall() {
 
 function finishInstall() {
   store.postInstallModId = null;
+  resetFilePrompt();
   postInstallAddons.value = [];
   errorMsg.value = "";
 }
@@ -133,6 +177,7 @@ function cancelInstall() {
   store.installingModPath = null;
   store.awaitingDropForId = null;
   store.postInstallModId = null;
+  resetFilePrompt();
   postInstallAddons.value = [];
   nexusInput.value = "";
   installPackId.value = "";
@@ -160,6 +205,18 @@ async function browseForArchive() {
       <p class="install-desc">
         Mod installed successfully! You can now add optional addon files (.pak or .zip).
       </p>
+
+      <div v-if="fileChoices" class="input-group">
+        <label>Which file did you download?</label>
+        <select class="dark-input" :disabled="fileBusy" @change="pickInstalledFile">
+          <option value="">Pick a file</option>
+          <optgroup v-for="g in fileGroups" :key="g.label" :label="g.label">
+            <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ fileChoiceLabel(postInstallMod?.name ?? "", f) }}</option>
+          </optgroup>
+        </select>
+        <span class="file-hint">The archive name did not match a file on Nexus. Skip this to set it later from the mod's details.</span>
+      </div>
+      <p v-else-if="fileSetTo" class="file-hint">File set to {{ fileSetTo }}.</p>
       
       <div class="addons-post-list" v-if="postInstallAddons.length">
         <div v-for="fname in postInstallAddons" :key="fname" class="addon-post-row">
@@ -234,6 +291,13 @@ async function browseForArchive() {
 </template>
 
 <style scoped>
+.file-hint {
+  display: block;
+  margin-top: 0.4rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
 .modal-overlay {
   position: fixed;
   top: 0; left: 0; right: 0; bottom: 0;

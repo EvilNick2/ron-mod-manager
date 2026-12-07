@@ -50,6 +50,31 @@ export function fileMissing(mod: FileMod): boolean {
   return missingFileNote(mod) !== "";
 }
 
+// A file picker option: "ATAK v8"
+export function fileChoiceLabel(modName: string, file: NexusFile): string {
+  return `${variantName(modName, file)}${file.version ? ` v${file.version.replace(/^[vV]/, "")}` : ""}`;
+}
+
+function choiceGroup(file: NexusFile): string {
+  switch (file.category) {
+    case "MAIN": return "Main files";
+    case "OPTIONAL": return "Optional files";
+    case "OLD_VERSION":
+    case "ARCHIVED": return "Old files";
+    default: return "Other files";
+  }
+}
+
+// Picker files under their kind, groups in the order the backend sorted them
+export function groupFiles(files: NexusFile[]): { label: string; files: NexusFile[] }[] {
+  const groups = new Map<string, NexusFile[]>();
+  for (const f of files) {
+    const label = choiceGroup(f);
+    groups.set(label, [...(groups.get(label) ?? []), f]);
+  }
+  return [...groups].map(([label, files]) => ({ label, files }));
+}
+
 // "pakchunk9999-Mods_wound_P.pak" reads "wound". The game's pak naming carries nothing to tell addons apart.
 export function addonDisplayName(filename: string): string {
   const name = filename

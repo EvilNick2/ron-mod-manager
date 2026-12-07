@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { refreshMods, isLinked } from "../packActions";
-import { addonDisplayName, addonFileLabel, categoryNote, copyLabel, fileLabel, variantName, type NexusFile } from "../modFiles";
+import { addonDisplayName, addonFileLabel, categoryNote, copyLabel, fileChoiceLabel, fileLabel, groupFiles, type NexusFile } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
 import { ref, computed, watch } from "vue";
@@ -109,29 +109,7 @@ const installedFileText = computed(() => {
   return (fileLabel(mod) || file.name) + (note ? ` (${note})` : "");
 });
 
-function choiceLabel(file: NexusFile): string {
-  return `${variantName(store.selectedMod?.name ?? "", file)}${file.version ? ` v${file.version.replace(/^[vV]/, "")}` : ""}`;
-}
-
-function choiceGroup(file: NexusFile): string {
-  switch (file.category) {
-    case "MAIN": return "Main files";
-    case "OPTIONAL": return "Optional files";
-    case "OLD_VERSION":
-    case "ARCHIVED": return "Old files";
-    default: return "Other files";
-  }
-}
-
-// The picker's files under their kind, groups in the order the backend sorted them
-const choiceGroups = computed(() => {
-  const groups = new Map<string, NexusFile[]>();
-  for (const f of fileChoices.value ?? []) {
-    const label = choiceGroup(f);
-    groups.set(label, [...(groups.get(label) ?? []), f]);
-  }
-  return [...groups].map(([label, files]) => ({ label, files }));
-});
+const choiceGroups = computed(() => groupFiles(fileChoices.value ?? []));
 
 async function openFilePicker(addon: string | null = null) {
   const mod = store.selectedMod;
@@ -297,7 +275,7 @@ const cleanDescription = computed(() => {
       <select v-if="fileChoices && pickerAddon === null" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
         <option value="">Which file is installed?</option>
         <optgroup v-for="g in choiceGroups" :key="g.label" :label="g.label">
-          <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ choiceLabel(f) }}</option>
+          <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ fileChoiceLabel(store.selectedMod.name, f) }}</option>
         </optgroup>
       </select>
       
@@ -424,7 +402,7 @@ const cleanDescription = computed(() => {
           <select v-if="fileChoices && pickerAddon === addon.filename" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
             <option value="">Pick a file</option>
             <optgroup v-for="g in choiceGroups" :key="g.label" :label="g.label">
-          <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ choiceLabel(f) }}</option>
+          <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ fileChoiceLabel(store.selectedMod.name, f) }}</option>
         </optgroup>
           </select>
           </template>
