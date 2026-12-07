@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/EvilNick2/ron-mod-manager/compare/v0.8.0...v0.8.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **deps:** update rfd to drop ashpd 0.8 which no longer builds on stable Rust ([240e526](https://github.com/EvilNick2/ron-mod-manager/commit/240e526e0d8501779230a2977f4df2022f6ac86d))
+
 ## [0.8.0](https://github.com/EvilNick2/ron-mod-manager/compare/v0.7.0...v0.8.0) (2026-12-07)
 
 
