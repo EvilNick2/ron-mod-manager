@@ -48,6 +48,77 @@ pub(crate) fn loose_files(mod_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Encodes a .wav as Ogg Vorbis at quality 6. The game only plays .ogg voice lines,
+/// checked in game on 2026-12-07 with Nexus mod 183.
+pub(crate) fn wav_to_ogg(wav: &Path, ogg: &Path) -> Result<(), String> {
+    use std::num::{NonZeroU32, NonZeroU8};
+    use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
+    let fail = |e: &dyn std::fmt::Display| format!("Could not convert {}: {}", wav.display(), e);
+
+    let mut reader = hound::WavReader::open(wav).map_err(|e| fail(&e))?;
+    let spec = reader.spec();
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>(),
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1u64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f32;
+            reader.samples::<i32>().map(|s| s.map(|v| v as f32 * scale)).collect()
+        }
+    }
+    .map_err(|e| fail(&e))?;
+    let rate = NonZeroU32::new(spec.sample_rate).ok_or_else(|| fail(&"no sample rate"))?;
+    let channels = u8::try_from(spec.channels).ok().and_then(NonZeroU8::new).ok_or_else(|| fail(&"unsupported channel count"))?;
+    let width = channels.get() as usize;
+
+    let tmp = ogg.with_extension("ogg.part");
+    let write = || -> Result<(), String> {
+        let sink = std::io::BufWriter::new(fs::File::create(&tmp).map_err(|e| fail(&e))?);
+        let mut encoder = VorbisEncoderBuilder::new(rate, channels, sink)
+            .map_err(|e| fail(&e))?
+            .bitrate_management_strategy(VorbisBitrateManagementStrategy::QualityVbr { target_quality: 0.6 })
+            .build()
+            .map_err(|e| fail(&e))?;
+        // libvorbis suggests blocks of about 1024 frames
+        for chunk in samples.chunks(1024 * width) {
+            let mut block = vec![Vec::with_capacity(chunk.len() / width); width];
+            for (i, s) in chunk.iter().enumerate() {
+                block[i % width].push(*s);
+            }
+            encoder.encode_audio_block(&block).map_err(|e| fail(&e))?;
+        }
+        let mut sink = encoder.finish().map_err(|e| fail(&e))?;
+        std::io::Write::flush(&mut sink).map_err(|e| fail(&e))?;
+        fs::rename(&tmp, ogg).map_err(|e| fail(&e))
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// Turns the mod's loose .wav files into .ogg next to them and removes the .wav.
+/// A file that fails stays as it was and is named in the result.
+pub(crate) fn convert_wavs(mod_dir: &Path) -> Vec<String> {
+    let mut failed = Vec::new();
+    for wav in loose_files(mod_dir) {
+        if !wav.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+            continue;
+        }
+        match wav_to_ogg(&wav, &wav.with_extension("ogg")) {
+            Ok(()) => {
+                let _ = fs::remove_file(&wav);
+            }
+            Err(e) => {
+                eprintln!("[LOOSE] {}", e);
+                failed.push(wav.strip_prefix(mod_dir).unwrap_or(&wav).to_string_lossy().to_string());
+            }
+        }
+    }
+    failed
+}
+
+// Voice line folders go here, one folder per character such as SWATJudge.
+// The game ignores Content/VO, which older mods name.
+const VOICE_DIR: &str = "ReadyOrNot/Content/VO_MOD";
+
 // Folders at the game root, and the folders under ReadyOrNot/ a mod folder can name on its own
 const ROOT_DIRS: [&str; 2] = ["ReadyOrNot", "Engine"];
 const GAME_DIRS: [&str; 3] = ["Content", "Binaries", "Plugins"];
@@ -67,7 +138,11 @@ pub(crate) fn guess_rules(mod_dir: &Path, game_root: &Path) -> Vec<DeployRule> {
 
     let mut rules: Vec<DeployRule> = parents
         .iter()
-        .filter_map(|dir| by_game_name(dir).or_else(|| by_existing_folder(dir, game_root)))
+        .filter_map(|dir| {
+            by_voice_folder(dir)
+                .or_else(|| by_game_name(dir))
+                .or_else(|| by_existing_folder(dir, game_root))
+        })
         .collect();
     rules.sort();
     rules.dedup();
@@ -93,6 +168,15 @@ fn by_game_name(dir: &[String]) -> Option<DeployRule> {
     }
     let (i, name) = dir.iter().enumerate().find_map(|(i, c)| named(&GAME_DIRS, c).map(|n| (i, n)))?;
     Some(DeployRule { from: dir[..=i].join("/"), to: format!("ReadyOrNot/{}", name) })
+}
+
+// A VO or VO_MOD folder holds character folders. Else a SWAT* folder is one character's lines.
+fn by_voice_folder(dir: &[String]) -> Option<DeployRule> {
+    if let Some(i) = dir.iter().position(|c| c.eq_ignore_ascii_case("VO") || c.eq_ignore_ascii_case("VO_MOD")) {
+        return Some(DeployRule { from: dir[..=i].join("/"), to: VOICE_DIR.to_string() });
+    }
+    let i = dir.iter().rposition(|c| c.len() > 4 && c[..4].eq_ignore_ascii_case("SWAT"))?;
+    Some(DeployRule { from: dir[..=i].join("/"), to: format!("{}/{}", VOICE_DIR, dir[i]) })
 }
 
 // The deepest folder of the mod whose name a folder in the game also has
@@ -184,13 +268,15 @@ mod tests {
     fn a_folder_named_like_the_game_maps_to_it() {
         let g = game();
         let m = scratch("guess-named");
-        put(&m, "Mod/ReadyOrNot/Content/VO/SWATJudge/a.wav", b"x");
-        put(&m, "Mod/ReadyOrNot/Content/VO/SWATJudge/b.wav", b"x");
+        put(&m, "Mod/ReadyOrNot/Content/Splash/a.bmp.uasset", b"x");
+        put(&m, "Mod/ReadyOrNot/Content/Splash/b.uexp", b"x");
         put(&m, "binaries/Win64/dwmapi.dll", b"x");
         put(&m, "Content/Movies/intro.bk2", b"x");
+        put(&m, "Other/ReadyOrNot/Content/VO/SWATJudge/a.ogg", b"x");
         assert_eq!(guess_rules(&m, &g), [
             rule("Content", "ReadyOrNot/Content"),
             rule("Mod/ReadyOrNot", "ReadyOrNot"),
+            rule("Other/ReadyOrNot/Content/VO", "ReadyOrNot/Content/VO_MOD"),
             rule("binaries", "ReadyOrNot/Binaries"),
         ]);
     }
@@ -205,21 +291,66 @@ mod tests {
 
     #[test]
     fn an_unknown_folder_gets_no_rule() {
-        // Mod 183 on the current game, which has no Content/VO
         let g = game();
         let m = scratch("guess-none");
-        put(&m, "AUSSIE_OPERATOR/AVLP_readme.txt", b"x");
-        put(&m, "AUSSIE_OPERATOR/SWATJudge/a.wav", b"x");
-        put(&m, "loose.wav", b"x");
+        put(&m, "Stuff/readme.txt", b"x");
+        put(&m, "Stuff/Sounds/a.ogg", b"x");
+        put(&m, "loose.ogg", b"x");
         assert!(guess_rules(&m, &g).is_empty());
     }
 
     #[test]
-    fn mod_183_maps_once_the_game_has_its_folder() {
+    fn mod_183_maps_its_character_folder_to_vo_mod() {
         let g = game();
-        fs::create_dir_all(g.join("ReadyOrNot/Content/VO/SWATJudge")).unwrap();
         let m = scratch("guess-183");
-        put(&m, "AUSSIE_OPERATOR/SWATJudge/a.wav", b"x");
-        assert_eq!(guess_rules(&m, &g), [rule("AUSSIE_OPERATOR/SWATJudge", "ReadyOrNot/Content/VO/SWATJudge")]);
+        put(&m, "AUSSIE_OPERATOR/AVLP_readme.txt", b"x");
+        put(&m, "AUSSIE_OPERATOR/SWATJudge/a.ogg", b"x");
+        assert_eq!(guess_rules(&m, &g), [rule("AUSSIE_OPERATOR/SWATJudge", "ReadyOrNot/Content/VO_MOD/SWATJudge")]);
+    }
+
+    #[test]
+    fn a_vo_folder_maps_to_vo_mod_as_a_whole() {
+        let g = game();
+        let m = scratch("guess-vo");
+        put(&m, "Mod/Content/VO/SWATJudge/a.ogg", b"x");
+        put(&m, "Mod/Content/VO/SWATAlpha/a.ogg", b"x");
+        assert_eq!(guess_rules(&m, &g), [rule("Mod/Content/VO", "ReadyOrNot/Content/VO_MOD")]);
+    }
+
+    fn write_wav(path: &Path, spec: hound::WavSpec, frames: usize) {
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..frames * spec.channels as usize {
+            let v = ((i as f32) * 0.05).sin();
+            match spec.sample_format {
+                hound::SampleFormat::Float => w.write_sample(v).unwrap(),
+                hound::SampleFormat::Int => w.write_sample((v * ((1i64 << (spec.bits_per_sample - 1)) - 1) as f32) as i32).unwrap(),
+            }
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn wavs_become_ogg_vorbis_and_the_wavs_go() {
+        let m = scratch("wav-ogg");
+        let stereo24 = hound::WavSpec { channels: 2, sample_rate: 44100, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
+        let mono16 = hound::WavSpec { channels: 1, sample_rate: 22050, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        fs::create_dir_all(m.join("SWATJudge")).unwrap();
+        write_wav(&m.join("SWATJudge/[CALL]Pain_0.wav"), stereo24, 44100);
+        write_wav(&m.join("SWATJudge/quiet.WAV"), mono16, 5000);
+        put(&m, "SWATJudge/broken.wav", b"not a wav");
+        put(&m, "addons/x.wav", b"left alone");
+
+        assert_eq!(convert_wavs(&m), ["SWATJudge/broken.wav"]);
+        assert!(!m.join("SWATJudge/[CALL]Pain_0.wav").exists() && !m.join("SWATJudge/quiet.WAV").exists());
+        assert!(m.join("SWATJudge/broken.wav").exists() && !m.join("SWATJudge/broken.ogg").exists());
+        assert!(m.join("addons/x.wav").exists());
+        assert!(!m.join("SWATJudge/[CALL]Pain_0.ogg.part").exists());
+
+        for (name, rate, channels) in [("[CALL]Pain_0.ogg", 44100, 2), ("quiet.ogg", 22050, 1)] {
+            let bytes = fs::read(m.join("SWATJudge").join(name)).unwrap();
+            assert_eq!(&bytes[..4], b"OggS");
+            let decoder = vorbis_rs::VorbisDecoder::new(std::io::Cursor::new(bytes)).unwrap();
+            assert_eq!((decoder.sampling_frequency().get(), decoder.channels().get()), (rate, channels));
+        }
     }
 }

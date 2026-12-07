@@ -392,6 +392,10 @@ fn replace_from_archive(mods_dir: &Path, paks_dir: Option<&Path>, mod_id: &str, 
     if let Err(e) = extracted {
         return Err(abandon_staging(&staging, e));
     }
+    // A .wav that will not convert stays, the rest of the mod still installs
+    for failed in crate::loose::convert_wavs(&staged) {
+        eprintln!("[VFS] {} keeps {} as .wav, the game will not play it", mod_id, failed);
+    }
     if let Some(paks_dir) = paks_dir {
         if let Err(e) = unlink_mod(paks_dir, mod_id) {
             return Err(abandon_staging(&staging, e));
