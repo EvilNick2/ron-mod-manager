@@ -383,7 +383,23 @@ fn extract_mod_archive(path: &Path, dest: &Path) -> Result<(), String> {
 }
 
 // Extracts into staging and swaps the result in, so a bad archive leaves the installed copy as it was
-fn replace_from_archive(mods_dir: &Path, paks_dir: Option<&Path>, mod_id: &str, target_dir: &Path, archive: &Path, was_enabled: bool) -> Result<(), String> {
+/// Install progress for the install dialog, sent while voice lines convert
+#[derive(Serialize, Clone)]
+struct InstallProgress {
+    stage: &'static str,
+    done: usize,
+    total: usize,
+}
+
+fn replace_from_archive(
+    mods_dir: &Path,
+    paks_dir: Option<&Path>,
+    mod_id: &str,
+    target_dir: &Path,
+    archive: &Path,
+    was_enabled: bool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(), String> {
     let staging = mods_dir.join(format!(".import-{}", uuid::Uuid::new_v4()));
     let staged = staging.join("new");
     let extracted = fs::create_dir_all(&staged)
@@ -393,7 +409,7 @@ fn replace_from_archive(mods_dir: &Path, paks_dir: Option<&Path>, mod_id: &str, 
         return Err(abandon_staging(&staging, e));
     }
     // A .wav that will not convert stays, the rest of the mod still installs
-    for failed in crate::loose::convert_wavs(&staged) {
+    for failed in crate::loose::convert_wavs(&staged, progress) {
         eprintln!("[VFS] {} keeps {} as .wav, the game will not play it", mod_id, failed);
     }
     if let Some(paks_dir) = paks_dir {
@@ -450,7 +466,15 @@ pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: Str
         .and_then(|v| v.get("enabled").and_then(Value::as_bool))
         .unwrap_or(false);
     let (m, p, k, t, a) = (mods_dir.clone(), paks_dir.clone(), mod_id.clone(), target_dir.clone(), PathBuf::from(&archive_path));
-    tauri::async_runtime::spawn_blocking(move || replace_from_archive(&m, p.as_deref(), &k, &t, &a, was_enabled))
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut throttle = crate::publish::Throttle::new();
+        replace_from_archive(&m, p.as_deref(), &k, &t, &a, was_enabled, &mut |done, total| {
+            if done == total || throttle.ready() {
+                let _ = handle.emit("install-progress", InstallProgress { stage: "converting", done, total });
+            }
+        })
+    })
         .await
         .map_err(|e| e.to_string())??;
 
@@ -2496,7 +2520,7 @@ mod tests {
             assert_eq!(archive_kind(&saved_as_zip).unwrap(), kind);
 
             let target = mods.join("5543");
-            replace_from_archive(&mods, None, "5543", &target, &saved_as_zip, false).unwrap();
+            replace_from_archive(&mods, None, "5543", &target, &saved_as_zip, false, &mut |_, _| {}).unwrap();
             assert_eq!(fs::read(target.join("Mod/a.pak")).unwrap(), b"pak-a ".repeat(200));
         }
         assert_eq!(archive_kind(&zip).unwrap(), ArchiveKind::Zip);
@@ -2520,7 +2544,7 @@ mod tests {
         let junk = mods.join("junk.zip");
         fs::write(&junk, b"not a zip").unwrap();
 
-        let err = replace_from_archive(&mods, None, "5543", &target, &junk, false).unwrap_err();
+        let err = replace_from_archive(&mods, None, "5543", &target, &junk, false, &mut |_, _| {}).unwrap_err();
         assert!(err.starts_with("Invalid zip archive"), "{err}");
         assert_eq!(fs::read(target.join("old.pak")).unwrap(), b"old");
         assert!(leftover_staging(&mods).is_empty());
@@ -2535,7 +2559,7 @@ mod tests {
         let archive = mods.join("mod.zip");
         write_zip(&archive, &[("Mod/new.pak", b"new")]);
 
-        replace_from_archive(&mods, None, "5543", &target, &archive, false).unwrap();
+        replace_from_archive(&mods, None, "5543", &target, &archive, false, &mut |_, _| {}).unwrap();
         assert!(!target.join("old.pak").exists());
         assert_eq!(fs::read(target.join("Mod/new.pak")).unwrap(), b"new");
         assert!(leftover_staging(&mods).is_empty());
@@ -2547,7 +2571,7 @@ mod tests {
         let pak = mods.join("solo.pak");
         fs::write(&pak, b"pak").unwrap();
 
-        replace_from_archive(&mods, None, "5543", &mods.join("5543"), &pak, false).unwrap();
+        replace_from_archive(&mods, None, "5543", &mods.join("5543"), &pak, false, &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(mods.join("5543/solo.pak")).unwrap(), b"pak");
         assert!(leftover_staging(&mods).is_empty());
     }

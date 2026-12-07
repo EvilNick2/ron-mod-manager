@@ -94,24 +94,49 @@ pub(crate) fn wav_to_ogg(wav: &Path, ogg: &Path) -> Result<(), String> {
     })
 }
 
-/// Turns the mod's loose .wav files into .ogg next to them and removes the .wav.
-/// A file that fails stays as it was and is named in the result.
-pub(crate) fn convert_wavs(mod_dir: &Path) -> Vec<String> {
-    let mut failed = Vec::new();
-    for wav in loose_files(mod_dir) {
-        if !wav.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-            continue;
-        }
-        match wav_to_ogg(&wav, &wav.with_extension("ogg")) {
-            Ok(()) => {
-                let _ = fs::remove_file(&wav);
-            }
-            Err(e) => {
-                eprintln!("[LOOSE] {}", e);
-                failed.push(wav.strip_prefix(mod_dir).unwrap_or(&wav).to_string_lossy().to_string());
-            }
-        }
+/// Turns the mod's loose .wav files into .ogg next to them and removes the .wav, on several threads.
+/// `progress` gets (done, total) from the calling thread. A file that fails stays as it was and is
+/// named in the result.
+pub(crate) fn convert_wavs(mod_dir: &Path, progress: &mut dyn FnMut(usize, usize)) -> Vec<String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let wavs: Vec<PathBuf> = loose_files(mod_dir)
+        .into_iter()
+        .filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+        .collect();
+    let total = wavs.len();
+    if total == 0 {
+        return Vec::new();
     }
+    progress(0, total);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8).min(total);
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<(&PathBuf, Result<(), String>)>();
+    let mut failed = Vec::new();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (tx, next, wavs) = (tx.clone(), &next, &wavs);
+            scope.spawn(move || {
+                while let Some(wav) = wavs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let result = wav_to_ogg(wav, &wav.with_extension("ogg"));
+                    if result.is_ok() {
+                        let _ = fs::remove_file(wav);
+                    }
+                    if tx.send((wav, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (done, (wav, result)) in rx.iter().enumerate() {
+            if let Err(e) = result {
+                eprintln!("[LOOSE] {}", e);
+                failed.push(wav.strip_prefix(mod_dir).unwrap_or(wav).to_string_lossy().to_string());
+            }
+            progress(done + 1, total);
+        }
+    });
+    failed.sort();
     failed
 }
 
@@ -669,7 +694,11 @@ mod tests {
         put(&m, "SWATJudge/broken.wav", b"not a wav");
         put(&m, "addons/x.wav", b"left alone");
 
-        assert_eq!(convert_wavs(&m), ["SWATJudge/broken.wav"]);
+        let mut seen = Vec::new();
+        assert_eq!(convert_wavs(&m, &mut |done, total| seen.push((done, total))), ["SWATJudge/broken.wav"]);
+        assert_eq!(seen.first(), Some(&(0, 3)));
+        assert_eq!(seen.last(), Some(&(3, 3)));
+        assert_eq!(seen.len(), 4);
         assert!(!m.join("SWATJudge/[CALL]Pain_0.wav").exists() && !m.join("SWATJudge/quiet.WAV").exists());
         assert!(m.join("SWATJudge/broken.wav").exists() && !m.join("SWATJudge/broken.ogg").exists());
         assert!(m.join("addons/x.wav").exists());

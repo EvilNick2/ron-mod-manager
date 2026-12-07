@@ -4,10 +4,22 @@ import { refreshMods } from "../packActions";
 import { copyLabel, fileChoiceLabel, fileLabel, groupFiles, type NexusFile } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Archive, FileArchive, FolderOpen, Puzzle, Trash2, Plus } from 'lucide-vue-next';
 
 const nexusInput = ref("");
+// Voice lines being converted to .ogg during an install, which can take a while for big voice packs
+const convertProgress = ref<{ done: number; total: number } | null>(null);
+const convertPercent = computed(() => {
+  const p = convertProgress.value;
+  return p && p.total ? Math.round((p.done / p.total) * 100) : 0;
+});
+let unlistenProgress: UnlistenFn | null = null;
+listen<{ stage: string; done: number; total: number }>("install-progress", (e) => {
+  if (isInstalling.value) convertProgress.value = { done: e.payload.done, total: e.payload.total };
+}).then((fn) => (unlistenProgress = fn));
+onBeforeUnmount(() => unlistenProgress?.());
 const isInstalling = ref(false);
 const errorMsg = ref("");
 const installPackId = ref("");
@@ -101,6 +113,7 @@ async function startInstall() {
   }
 
   isInstalling.value = true;
+  convertProgress.value = null;
   try {
     console.log("[InstallModal] Starting install for modId:", modId, "path:", archivePath);
     await invoke("install_mod_archive", { 
@@ -138,6 +151,7 @@ async function startInstall() {
     errorMsg.value = typeof e === 'string' ? e : JSON.stringify(e);
   } finally {
     isInstalling.value = false;
+    convertProgress.value = null;
   }
 }
 
@@ -278,12 +292,17 @@ async function browseForArchive() {
         </select>
       </div>
       
+      <div v-if="isInstalling && convertProgress" class="convert-progress">
+        <p class="convert-line">Converting voice lines to .ogg: {{ convertProgress.done }} / {{ convertProgress.total }}</p>
+        <div class="convert-track"><div class="convert-fill" :style="{ width: convertPercent + '%' }"></div></div>
+      </div>
+
       <div v-if="errorMsg" class="error-msg">{{ errorMsg }}</div>
 
       <div class="modal-actions">
         <button class="secondary-btn" @click="cancelInstall" :disabled="isInstalling">Cancel</button>
         <button class="primary-btn" @click="startInstall" :disabled="isInstalling || !store.installingModPath">
-          {{ isInstalling ? 'Extracting...' : 'Install Mod' }}
+          {{ isInstalling ? (convertProgress ? 'Converting...' : 'Extracting...') : 'Install Mod' }}
         </button>
       </div>
     </div>
@@ -291,6 +310,29 @@ async function browseForArchive() {
 </template>
 
 <style scoped>
+.convert-progress {
+  margin-top: 0.75rem;
+}
+
+.convert-line {
+  margin: 0 0 0.4rem;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.convert-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-card);
+  overflow: hidden;
+}
+
+.convert-fill {
+  height: 100%;
+  background: var(--accent-primary);
+  transition: width 0.2s;
+}
+
 .file-hint {
   display: block;
   margin-top: 0.4rem;
