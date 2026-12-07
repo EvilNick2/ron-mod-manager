@@ -34,6 +34,10 @@ pub fn run() {
             // Runs before the window loads, so before the first scan and before any op can stage
             // Listed now, removed off the main thread so a large leftover does not delay the window
             if let Ok(mods_dir) = vfs::get_mods_dir(app.handle()) {
+                let rolled_back = loose::recover(&mods_dir);
+                if rolled_back > 0 {
+                    eprintln!("[LOOSE] Rolled back {} game files of an enable that did not finish", rolled_back);
+                }
                 let leftovers = vfs::leftover_staging(&mods_dir);
                 if !leftovers.is_empty() {
                     std::thread::spawn(move || vfs::remove_staging(&leftovers));

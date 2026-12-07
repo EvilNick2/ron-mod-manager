@@ -240,6 +240,54 @@ struct Deployed {
     links: Vec<DeployedLink>,
     // Folders made for the links, outermost first
     dirs: Vec<PathBuf>,
+    // Game files moved aside for a link, put back on undeploy
+    #[serde(default)]
+    replaced: Vec<Replaced>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Replaced {
+    path: PathBuf,
+    backup: PathBuf,
+    sha256: String,
+}
+
+const BACKUPS: &str = ".backups";
+
+fn locked(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32))
+}
+
+fn io_error(what: &str, path: &Path, e: std::io::Error) -> String {
+    if locked(&e) {
+        "Close Ready or Not and try again".to_string()
+    } else {
+        format!("Could not {} {}: {}", what, path.display(), e)
+    }
+}
+
+/// Moves a file, by rename when it can and else by copy, hash check and delete, for a mods folder
+/// on another drive than the game. The copy is checked against `sha256` before the original goes.
+fn move_checked(from: &Path, to: &Path, sha256: &str, rename: fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|e| io_error("create", parent, e))?;
+    }
+    if rename(from, to).is_ok() {
+        return Ok(());
+    }
+    fs::copy(from, to).map_err(|e| io_error("copy", from, e))?;
+    if crate::hashing::sha256_file(to)? != sha256 {
+        let _ = fs::remove_file(to);
+        return Err(format!("The copy of {} did not match, nothing was changed", from.display()));
+    }
+    fs::remove_file(from).map_err(|e| {
+        let _ = fs::remove_file(to);
+        io_error("move", from, e)
+    })
+}
+
+fn plain_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -330,15 +378,18 @@ pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path
     let game_root = game_root_for(paks_dir).ok_or("The game folder is not set, so game files cannot be placed")?;
     let plan = planned(mod_dir, &game_root, &rules)?;
     let others = all_records(mods_dir);
+    let mut replaced = Vec::new();
     for (_, dst) in &plan {
-        if dst.symlink_metadata().is_err() {
-            continue;
+        let Ok(meta) = dst.symlink_metadata() else { continue };
+        let rel = dst.strip_prefix(&game_root).unwrap_or(dst);
+        if let Some((_, r)) = others.iter().find(|(_, r)| r.key != key && r.links.iter().any(|l| &l.path == dst)) {
+            return Err(format!("{} is already placed by {}. Turn that mod off first.", rel.display(), mod_name(mods_dir, &r.key)));
         }
-        let rel = dst.strip_prefix(&game_root).unwrap_or(dst).display();
-        return Err(match others.iter().find(|(_, r)| r.key != key && r.links.iter().any(|l| &l.path == dst)) {
-            Some((_, r)) => format!("{} is already placed by {}. Turn that mod off first.", rel, mod_name(mods_dir, &r.key)),
-            None => format!("{} is already in the game folder. The manager does not replace game files yet.", rel),
-        });
+        if !meta.is_file() {
+            return Err(format!("{} is in the way in the game folder and is not a file", rel.display()));
+        }
+        // A game file: it is moved aside and put back when the mod is turned off
+        replaced.push(Replaced { path: dst.clone(), backup: mods_dir.join(BACKUPS).join(rel), sha256: crate::hashing::sha256_file(dst)? });
     }
 
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -355,6 +406,7 @@ pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path
         key: key.to_string(),
         links: plan.iter().map(|(src, dst)| DeployedLink { path: dst.clone(), size: fs::metadata(src).map(|m| m.len()).unwrap_or(0) }).collect(),
         dirs: dirs.clone(),
+        replaced,
     };
     let path = record_path(mods_dir, key);
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| format!("Could not record game files: {}", e))?;
@@ -364,6 +416,9 @@ pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path
     let place = || -> Result<(), String> {
         for d in &dirs {
             fs::create_dir(d).map_err(|e| format!("Could not create {}: {}", d.display(), e))?;
+        }
+        for r in &record.replaced {
+            move_checked(&r.path, &r.backup, &r.sha256, plain_rename)?;
         }
         for (src, dst) in &plan {
             crate::vfs::create_link(src, dst).map_err(|e| format!("Could not place {}: {}", dst.display(), e))?;
@@ -390,20 +445,29 @@ fn is_ours(link: &DeployedLink, _mods_dir: &Path) -> bool {
     fs::symlink_metadata(&link.path).is_ok_and(|m| m.is_file() && m.len() == link.size)
 }
 
+/// Also finishes or rolls back a deploy a crash cut short, since each step leaves a state this reads:
+/// our link is removed, a game file in its place is newer than the backup and stays, an empty place
+/// gets the backup back.
 fn undeploy_record(mods_dir: &Path, record_file: &Path, record: &Deployed) -> Result<usize, String> {
     let mut removed = 0;
     for link in &record.links {
         if !is_ours(link, mods_dir) {
             continue;
         }
-        fs::remove_file(&link.path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32)) {
-                "Close Ready or Not and try again".to_string()
-            } else {
-                format!("Could not remove {}: {}", link.path.display(), e)
-            }
-        })?;
+        fs::remove_file(&link.path).map_err(|e| io_error("remove", &link.path, e))?;
         removed += 1;
+    }
+    for r in &record.replaced {
+        if !r.backup.exists() {
+            continue;
+        }
+        if r.path.symlink_metadata().is_ok() {
+            // A game update or verify put a newer file there, the backup is stale
+            let _ = fs::remove_file(&r.backup);
+        } else {
+            move_checked(&r.backup, &r.path, &r.sha256, plain_rename)?;
+        }
+        prune_backup_dirs(mods_dir, &r.backup);
     }
     // Innermost first, and only while empty, so nothing the game or the user put there goes
     for dir in record.dirs.iter().rev() {
@@ -411,6 +475,16 @@ fn undeploy_record(mods_dir: &Path, record_file: &Path, record: &Deployed) -> Re
     }
     fs::remove_file(record_file).map_err(|e| format!("Could not update the game files record: {}", e))?;
     Ok(removed)
+}
+
+// Empty folders left in .backups once a file goes back
+fn prune_backup_dirs(mods_dir: &Path, backup: &Path) {
+    let root = mods_dir.join(BACKUPS);
+    for dir in backup.ancestors().skip(1).take_while(|d| d.starts_with(&root)) {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+    }
 }
 
 /// Removes the loose files deploy placed for key. Returns how many were removed.
@@ -428,10 +502,20 @@ pub(crate) fn is_deployed(mods_dir: &Path, key: &str) -> bool {
 
 /// Removes the game files of mods whose folder is gone. Returns how many files were removed.
 pub(crate) fn sweep(mods_dir: &Path) -> usize {
+    sweep_where(mods_dir, |d| !d.is_dir())
+}
+
+/// At startup, before any op: also rolls back the deploy of a mod that is not on, which is what a
+/// crash during an enable leaves, as the enabled flag is set last. Not safe while an enable runs.
+pub(crate) fn recover(mods_dir: &Path) -> usize {
+    sweep_where(mods_dir, |d| !d.is_dir() || !crate::vfs::flag_enabled(d))
+}
+
+fn sweep_where(mods_dir: &Path, undo: impl Fn(&Path) -> bool) -> usize {
     let mut removed = 0;
     for (path, record) in all_records(mods_dir) {
-        let gone = crate::packs::resolve_key(mods_dir, &record.key).map_or(true, |d| !d.is_dir());
-        if gone {
+        let off = crate::packs::resolve_key(mods_dir, &record.key).map_or(true, |d| undo(&d));
+        if off {
             removed += undeploy_record(mods_dir, &path, &record).unwrap_or(0);
         }
     }
@@ -597,19 +681,95 @@ mod tests {
         assert!(!is_deployed(&mods, "183"));
     }
 
-    #[test]
-    fn a_game_file_in_the_way_stops_the_deploy_and_leaves_nothing() {
-        let (mods, game, paks) = setup("deploy-game-file");
+    fn movie_mod(mods: &Path) -> PathBuf {
         let dir = mods.join("50");
-        put(&dir, "Movies/intro.bk2", b"mod");
+        put(&dir, "Movies/intro.bk2", b"mod intro");
         put(&dir, "Movies/new.bk2", b"mod");
         fs::write(dir.join("metadata.json"), r#"{"deploy": [{"from": "Movies", "to": "ReadyOrNot/Content/Movies"}]}"#).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_replaced_game_file_comes_back_byte_for_byte() {
+        let (mods, game, paks) = setup("replace-round");
+        let dir = movie_mod(&mods);
+        let intro = game.join("ReadyOrNot/Content/Movies/intro.bk2");
         let before = game_tree(&game);
-        let err = deploy(&mods, &paks, "50", &dir).unwrap_err();
-        assert!(err.contains("ReadyOrNot/Content/Movies/intro.bk2") && err.contains("game folder"), "{err}");
+        assert_eq!(deploy(&mods, &paks, "50", &dir).unwrap(), 2);
+        assert_eq!(fs::read(&intro).unwrap(), b"mod intro");
+        assert_eq!(fs::read(mods.join(".backups/ReadyOrNot/Content/Movies/intro.bk2")).unwrap(), b"game file");
+        undeploy(&mods, "50").unwrap();
+        assert_eq!(fs::read(&intro).unwrap(), b"game file");
         assert_eq!(game_tree(&game), before);
+        assert!(!mods.join(".backups/ReadyOrNot").exists());
+    }
+
+    #[test]
+    fn a_backup_on_another_drive_goes_by_copy_and_check() {
+        let root = scratch("move-copy");
+        let (from, to) = (root.join("game/a.bin"), root.join("backups/x/a.bin"));
+        put(&root, "game/a.bin", b"original");
+        let sha = crate::hashing::sha256_file(&from).unwrap();
+        let no_rename: fn(&Path, &Path) -> std::io::Result<()> = |_, _| Err(std::io::Error::other("cross device"));
+        move_checked(&from, &to, &sha, no_rename).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), b"original");
+        put(&root, "game/b.bin", b"changed");
+        let err = move_checked(&root.join("game/b.bin"), &root.join("backups/b.bin"), &sha, no_rename).unwrap_err();
+        assert!(err.contains("did not match"), "{err}");
+        assert!(root.join("game/b.bin").exists() && !root.join("backups/b.bin").exists());
+    }
+
+    #[test]
+    fn a_game_update_over_our_link_keeps_the_new_file() {
+        let (mods, game, paks) = setup("replace-updated");
+        let dir = movie_mod(&mods);
+        let intro = game.join("ReadyOrNot/Content/Movies/intro.bk2");
+        deploy(&mods, &paks, "50", &dir).unwrap();
+        fs::remove_file(&intro).unwrap();
+        fs::write(&intro, b"patched game file").unwrap();
+        undeploy(&mods, "50").unwrap();
+        assert_eq!(fs::read(&intro).unwrap(), b"patched game file");
+        assert!(!mods.join(".backups/ReadyOrNot/Content/Movies/intro.bk2").exists());
+    }
+
+    #[test]
+    fn a_crash_mid_enable_is_rolled_back() {
+        let (mods, game, paks) = setup("replace-crash");
+        let dir = movie_mod(&mods);
+        let intro = game.join("ReadyOrNot/Content/Movies/intro.bk2");
+        deploy(&mods, &paks, "50", &dir).unwrap();
+        let record = fs::read(record_path(&mods, "50")).unwrap();
+
+        // Stopped after the backup move, before the link: the place is empty, the backup goes back
+        fs::remove_file(&intro).unwrap();
+        fs::remove_file(game.join("ReadyOrNot/Content/Movies/new.bk2")).unwrap();
+        assert_eq!(sweep(&mods), 0, "the folder is there, only startup recovery rolls back");
+        assert!(is_deployed(&mods, "50"));
+        assert_eq!(recover(&mods), 0);
+        assert_eq!(fs::read(&intro).unwrap(), b"game file");
+        assert!(!is_deployed(&mods, "50"));
+
+        // Stopped right after the record was written: the game file is still there and stays
+        fs::write(record_path(&mods, "50"), &record).unwrap();
+        recover(&mods);
+        assert_eq!(fs::read(&intro).unwrap(), b"game file");
+        assert!(!is_deployed(&mods, "50"));
+    }
+
+    #[test]
+    fn a_folder_in_the_way_is_refused() {
+        let (mods, game, paks) = setup("replace-dir");
+        let dir = movie_mod(&mods);
+        fs::create_dir_all(game.join("ReadyOrNot/Content/Movies/new.bk2")).unwrap();
+        assert!(deploy(&mods, &paks, "50", &dir).unwrap_err().contains("not a file"));
         assert_eq!(fs::read(game.join("ReadyOrNot/Content/Movies/intro.bk2")).unwrap(), b"game file");
         assert!(!is_deployed(&mods, "50"));
+        assert!(record_of_none(&mods));
+    }
+
+    fn record_of_none(mods: &Path) -> bool {
+        all_records(mods).is_empty()
     }
 
     #[test]
@@ -656,6 +816,16 @@ mod tests {
         fs::write(&a, b"from a game update").unwrap();
         assert_eq!(undeploy(&mods, "183").unwrap(), 1);
         assert_eq!(fs::read(&a).unwrap(), b"from a game update");
+    }
+
+    #[test]
+    fn recovery_keeps_mods_that_are_on() {
+        let (mods, game, paks) = setup("recover-on");
+        let on = judge(&mods, "200", "ReadyOrNot/Content/VO_MOD/SWATAlpha");
+        crate::vfs::set_enabled_flag(&on, true);
+        deploy(&mods, &paks, "200", &on).unwrap();
+        assert_eq!(recover(&mods), 0);
+        assert!(is_deployed(&mods, "200") && game.join("ReadyOrNot/Content/VO_MOD/SWATAlpha/a.ogg").exists());
     }
 
     #[test]
