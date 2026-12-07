@@ -1279,21 +1279,23 @@ fn zip_items(dir: &Path, prefix: &str, out: &mut Vec<ZipItem>) -> Result<(), Str
     Ok(())
 }
 
-static PRESET_EXPORTS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+// Keyed by mods folder and preset name
+static PRESET_EXPORTS: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-fn preset_exports() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+fn preset_exports() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<(PathBuf, String)>> {
     PRESET_EXPORTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Marks a saved preset's export as running until dropped. A preset has no pack folder for an OpGuard.
-pub(crate) struct PresetExport(String);
+pub(crate) struct PresetExport((PathBuf, String));
 
 impl PresetExport {
-    pub(crate) fn begin(name: &str) -> Result<PresetExport, String> {
-        if !preset_exports().insert(name.to_string()) {
+    pub(crate) fn begin(mods_dir: &Path, name: &str) -> Result<PresetExport, String> {
+        let entry = (mods_dir.to_path_buf(), name.to_string());
+        if !preset_exports().insert(entry.clone()) {
             return Err(format!("{} is busy, try again when it finishes", name));
         }
-        Ok(PresetExport(name.to_string()))
+        Ok(PresetExport(entry))
     }
 }
 
@@ -1303,11 +1305,12 @@ impl Drop for PresetExport {
     }
 }
 
-/// Saved presets being exported, keyed as their progress is
-pub(crate) fn exporting_presets() -> Vec<PackRef> {
+/// Saved presets in mods_dir being exported, keyed as their progress is
+pub(crate) fn exporting_presets(mods_dir: &Path) -> Vec<PackRef> {
     preset_exports()
         .iter()
-        .map(|name| PackRef { pack_id: export_op_key(name), name: name.clone(), version: None })
+        .filter(|(dir, _)| dir == mods_dir)
+        .map(|(_, name)| PackRef { pack_id: export_op_key(name), name: name.clone(), version: None })
         .collect()
 }
 
@@ -1475,7 +1478,7 @@ pub async fn export_preset(app_handle: tauri::AppHandle, preset_name: String, ve
     // A pack export holds the pack so nothing changes it mid zip, and so it can be cancelled. A saved preset has no folder to hold.
     let (op, _preset) = match preset_name.strip_prefix("pack:") {
         Some(pack_id) => (Some(OpGuard::begin_named(&mods_dir.join(pack_id), OpKind::Export, preset_json["name"].as_str().unwrap_or(pack_id))?), None),
-        None => (None, Some(PresetExport::begin(&preset_name)?)),
+        None => (None, Some(PresetExport::begin(&mods_dir, &preset_name)?)),
     };
     let handle = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -3045,10 +3048,12 @@ mod tests {
 
     #[test]
     fn a_preset_exports_once_at_a_time() {
-        let first = PresetExport::begin("Twice Preset").unwrap();
-        assert!(PresetExport::begin("Twice Preset").is_err());
+        let m = scratch("preset-twice");
+        let first = PresetExport::begin(&m, "Twice Preset").unwrap();
+        assert!(PresetExport::begin(&m, "Twice Preset").is_err());
+        assert!(PresetExport::begin(&scratch("preset-other"), "Twice Preset").is_ok());
         drop(first);
-        assert!(PresetExport::begin("Twice Preset").is_ok());
+        assert!(PresetExport::begin(&m, "Twice Preset").is_ok());
     }
 
     #[test]
