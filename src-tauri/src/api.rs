@@ -95,6 +95,22 @@ pub(crate) fn match_file<'a>(archive_name: &str, files: &'a [NexusFile]) -> Opti
     })
 }
 
+/// MAIN files first, then the other kinds, with old and archived files last. Newest first within each.
+pub(crate) fn sort_for_picker(mut files: Vec<NexusFile>) -> Vec<NexusFile> {
+    let rank = |f: &NexusFile| match f.category.as_deref() {
+        Some("MAIN") => 0,
+        Some("OLD_VERSION") | Some("ARCHIVED") => 2,
+        _ => 1,
+    };
+    files.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.uploaded_timestamp.cmp(&a.uploaded_timestamp)));
+    files
+}
+
+#[tauri::command]
+pub async fn list_mod_files(mod_id: u32) -> Result<Vec<NexusFile>, String> {
+    Ok(sort_for_picker(fetch_mod_files("readyornot", mod_id).await?))
+}
+
 pub async fn fetch_mod_files(game_domain: &str, mod_id: u32) -> Result<Vec<NexusFile>, String> {
     let api_key = crate::config::get_api_key()?.ok_or("No API key found. Please log in first.")?;
     let url = format!("https://api.nexusmods.com/v1/games/{}/mods/{}/files.json", game_domain, mod_id);
@@ -449,6 +465,18 @@ mod nexus_file_tests {
         assert_eq!(dup.version.as_deref(), Some("8"));
         let renamed = match_file("atak-3063-8-1773755370.7z", &files).unwrap();
         assert_eq!(renamed.name, "Better Vests Remastered ATAK");
+    }
+
+    #[test]
+    fn picker_lists_main_files_first_newest_first() {
+        let sorted = super::sort_for_picker(files());
+        let top: Vec<_> = sorted.iter().take(2).map(|f| (f.name.as_str(), f.category.as_deref())).collect();
+        assert_eq!(top, [("Better Vests Remastered Standard", Some("MAIN")), ("Better Vests Remastered ATAK", Some("MAIN"))]);
+        let old_kinds = [Some("OLD_VERSION"), Some("ARCHIVED")];
+        let first_old = sorted.iter().position(|f| old_kinds.contains(&f.category.as_deref())).unwrap();
+        assert!(sorted[first_old..].iter().all(|f| old_kinds.contains(&f.category.as_deref())));
+        let old: Vec<_> = sorted[first_old..].iter().map(|f| f.uploaded_timestamp).collect();
+        assert!(old.windows(2).all(|w| w[0] >= w[1]));
     }
 
     #[test]

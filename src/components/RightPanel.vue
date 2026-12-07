@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { refreshMods, isLinked } from "../packActions";
-import { categoryNote, copyLabel, fileLabel } from "../modFiles";
+import { categoryNote, copyLabel, fileLabel, variantName, type NexusFile } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 import { ExternalLink, Download, PackageSearch, X, Plus, Puzzle, Trash2 } from 'lucide-vue-next';
 import PackDetails from './PackDetails.vue';
 
@@ -87,6 +87,54 @@ const alsoIn = computed(() => {
   if (!sel || sel.is_online || sel.nexus_mod_id == null) return [];
   return store.mods.filter((m: any) => m.nexus_mod_id === sel.nexus_mod_id && m.id !== sel.id);
 });
+
+const fileChoices = ref<NexusFile[] | null>(null);
+const fileBusy = ref(false);
+
+// A linked pack's files come from its creator
+const canSetFile = computed(() => {
+  const mod = store.selectedMod;
+  return !!mod && !mod.is_online && mod.nexus_mod_id != null && !(mod.pack && isLinked(mod.pack.pack_id));
+});
+
+watch(() => store.selectedMod?.id, () => { fileChoices.value = null; });
+
+function choiceLabel(file: NexusFile): string {
+  const kind = file.category ? ` (${categoryNote(file) || "main"})` : "";
+  return `${variantName(store.selectedMod?.name ?? "", file)}${file.version ? ` v${file.version.replace(/^[vV]/, "")}` : ""}${kind}`;
+}
+
+async function openFilePicker() {
+  const mod = store.selectedMod;
+  if (!mod || fileBusy.value) return;
+  errorMsg.value = "";
+  fileBusy.value = true;
+  try {
+    fileChoices.value = await invoke("list_mod_files", { modId: mod.nexus_mod_id }) as NexusFile[];
+  } catch (e: any) {
+    errorMsg.value = "Could not list the mod's files on Nexus: " + e;
+  } finally {
+    fileBusy.value = false;
+  }
+}
+
+async function pickFile(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const fileId = Number(select.value);
+  const mod = store.selectedMod;
+  if (!mod || !select.value) return;
+  errorMsg.value = "";
+  fileBusy.value = true;
+  try {
+    await invoke("set_mod_file", { key: mod.id, fileId });
+    fileChoices.value = null;
+    await reselect(mod.id);
+  } catch (e: any) {
+    errorMsg.value = "Could not set the file: " + e;
+  } finally {
+    fileBusy.value = false;
+  }
+}
 
 async function reselect(newKey: string) {
   await refreshMods();
@@ -201,6 +249,16 @@ const cleanDescription = computed(() => {
         </span>
         <span class="detail-value" v-else>Unknown</span>
       </div>
+      <div class="detail-row" v-if="canSetFile && !fileChoices">
+        <span class="detail-label"></span>
+        <a href="#" class="also-in-link" :class="{ busy: fileBusy }" @click.prevent="openFilePicker">
+          {{ fileBusy ? "Loading files..." : store.selectedMod.installed_file ? "Change file" : "Set file" }}
+        </a>
+      </div>
+      <select v-if="fileChoices" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
+        <option value="">Which file is installed?</option>
+        <option v-for="f in fileChoices" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ choiceLabel(f) }}</option>
+      </select>
       
       <div class="detail-row" v-if="store.selectedMod.pack">
         <span class="detail-label">Modpack</span>
@@ -497,6 +555,15 @@ const cleanDescription = computed(() => {
 
 .also-in-link:hover {
   text-decoration: underline;
+}
+
+.also-in-link.busy {
+  pointer-events: none;
+  color: var(--text-muted);
+}
+
+.file-select {
+  margin-bottom: 0.75rem;
 }
 
 .pack-select, .pack-btn {

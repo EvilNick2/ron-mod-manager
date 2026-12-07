@@ -587,6 +587,25 @@ pub(crate) fn sweep_orphans(_paks_dir: &Path, _mods_dir: &Path) -> usize {
     0
 }
 
+/// Sets the file by hand for a mod installed before files were recorded. A pack with the mod then has a change to publish.
+fn record_mod_file(mods_dir: &Path, key: &str, file: &crate::api::NexusFile) -> Result<(), String> {
+    ensure_editable(mods_dir, key)?;
+    set_installed_file(&resolve_key(mods_dir, key)?, Some(file));
+    mark_dirty(mods_dir, key);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_mod_file(app_handle: tauri::AppHandle, key: String, file_id: u64) -> Result<(), String> {
+    let mods_dir = get_mods_dir(&app_handle)?;
+    ensure_editable(&mods_dir, &key)?;
+    let nexus_id = scan_dir(&mods_dir).into_iter().find(|m| m.id == key).and_then(|m| m.nexus_mod_id)
+        .ok_or("This mod has no Nexus id")?;
+    let files = crate::api::fetch_mod_files("readyornot", nexus_id).await?;
+    let file = files.iter().find(|f| f.file_id == file_id).ok_or("That file is no longer listed on Nexus")?;
+    record_mod_file(&mods_dir, &key, file)
+}
+
 /// Records which Nexus file the mod's files came from, or forgets it when that is not known
 fn set_installed_file(mod_dir: &Path, file: Option<&crate::api::NexusFile>) {
     let metadata_path = mod_dir.join("metadata.json");
@@ -3421,6 +3440,39 @@ mod tests {
         let bare = mods.iter().find(|x| x.id == "4296").unwrap();
         assert!(bare.installed_file.is_none());
         assert_eq!(bare.version, "");
+    }
+
+    #[test]
+    fn setting_a_file_by_hand_marks_the_pack_changed() {
+        use crate::packs::{read_manifest, write_manifest, PackManifest, Published};
+        let m = scratch("set-file");
+        put(&m, "CS/3063/metadata.json", br#"{"name": "Better Vests Remastered"}"#);
+        write_manifest(&m.join("CS"), &PackManifest {
+            pack_id: "CS".into(), name: "Casual Shitters".into(), mod_ids: vec!["3063".into()],
+            published: Some(Published { server: Some("https://packs.example".into()), dirty: false }),
+            ..Default::default() }).unwrap();
+        let atak = crate::api::NexusFile {
+            file_id: 7, name: "Better Vests Remastered ATAK".into(), version: Some("8".into()), category: Some("MAIN".into()),
+            file_name: "Better Vests Remastered ATAK-3063-8-1773755370.zip".into(), uploaded_timestamp: 1773755370,
+        };
+        record_mod_file(&m, "CS/3063", &atak).unwrap();
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["installed_file"]["file_id"], 7);
+        assert!(read_manifest(&m.join("CS")).unwrap().published.unwrap().dirty);
+    }
+
+    #[test]
+    fn setting_a_file_is_refused_on_a_linked_pack() {
+        use crate::packs::{write_manifest, PackManifest, PackSource};
+        let m = scratch("set-file-linked");
+        put(&m, "CS/3063/metadata.json", b"{}");
+        write_manifest(&m.join("CS"), &PackManifest {
+            pack_id: "CS".into(), name: "Casual Shitters".into(), mod_ids: vec!["3063".into()],
+            source: Some(PackSource { kind: "server".into(), ..Default::default() }), ..Default::default() }).unwrap();
+        let file = crate::api::NexusFile {
+            file_id: 7, name: "x".into(), version: None, category: None, file_name: "x.zip".into(), uploaded_timestamp: 0,
+        };
+        assert!(record_mod_file(&m, "CS/3063", &file).is_err());
+        assert!(read_json(&m.join("CS/3063/metadata.json")).get("installed_file").is_none());
     }
 
     #[test]
