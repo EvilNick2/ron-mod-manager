@@ -96,11 +96,12 @@ pub(crate) fn match_file<'a>(archive_name: &str, files: &'a [NexusFile]) -> Opti
 }
 
 /// MAIN files first, then the other kinds, with old and archived files last. Newest first within each.
-pub(crate) fn sort_for_picker(mut files: Vec<NexusFile>) -> Vec<NexusFile> {
+/// Main files first for a mod, optional files first for an addon, old files last, newest first in each
+pub(crate) fn sort_for_picker(mut files: Vec<NexusFile>, for_addon: bool) -> Vec<NexusFile> {
     let rank = |f: &NexusFile| match f.category.as_deref() {
-        Some("MAIN") => 0,
         Some("OLD_VERSION") | Some("ARCHIVED") => 2,
-        _ => 1,
+        Some("MAIN") => if for_addon { 1 } else { 0 },
+        _ => if for_addon { 0 } else { 1 },
     };
     files.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.uploaded_timestamp.cmp(&a.uploaded_timestamp)));
     files
@@ -121,9 +122,16 @@ pub(crate) fn sole_main_file<'a>(files: &'a [NexusFile], installed_version: &str
     same_version(only.version.as_deref()?, installed_version).then_some(only)
 }
 
+/// The file an addon most likely came from: sole_main_file, when the mod has no other current file such as an optional one
+pub(crate) fn only_current_file<'a>(files: &'a [NexusFile], installed_version: &str) -> Option<&'a NexusFile> {
+    let main = sole_main_file(files, installed_version)?;
+    let current = files.iter().filter(|f| !matches!(f.category.as_deref(), Some("OLD_VERSION") | Some("ARCHIVED"))).count();
+    (current == 1).then_some(main)
+}
+
 #[tauri::command]
-pub async fn list_mod_files(mod_id: u32) -> Result<Vec<NexusFile>, String> {
-    Ok(sort_for_picker(fetch_mod_files("readyornot", mod_id).await?))
+pub async fn list_mod_files(mod_id: u32, for_addon: Option<bool>) -> Result<Vec<NexusFile>, String> {
+    Ok(sort_for_picker(fetch_mod_files("readyornot", mod_id).await?, for_addon.unwrap_or(false)))
 }
 
 pub async fn fetch_mod_files(game_domain: &str, mod_id: u32) -> Result<Vec<NexusFile>, String> {
@@ -450,7 +458,7 @@ mod browser_url_tests {
 
 #[cfg(test)]
 mod nexus_file_tests {
-    use super::{match_file, parse_mod_files, sole_main_file, NexusFile};
+    use super::{match_file, only_current_file, parse_mod_files, sole_main_file, NexusFile};
 
     fn files() -> Vec<NexusFile> {
         let json: serde_json::Value = serde_json::from_str(include_str!("../testdata/nexus_files_3063.json")).unwrap();
@@ -483,8 +491,23 @@ mod nexus_file_tests {
     }
 
     #[test]
+    fn an_addon_comes_from_the_main_file_when_nothing_else_is_current() {
+        let files = [file(1, "ARCHIVED", "1.0"), file(2, "MAIN", "1"), file(3, "OLD_VERSION", "0.9")];
+        assert_eq!(only_current_file(&files, "1").map(|f| f.file_id), Some(2));
+        let with_optional = [file(2, "MAIN", "1"), file(3, "OPTIONAL", "1")];
+        assert!(only_current_file(&with_optional, "1").is_none());
+        assert!(only_current_file(&files, "0.9").is_none());
+    }
+
+    #[test]
+    fn addon_picker_lists_optional_files_first() {
+        let sorted = super::sort_for_picker(vec![file(1, "MAIN", "1"), file(2, "ARCHIVED", "1"), file(3, "OPTIONAL", "1")], true);
+        assert_eq!(sorted.iter().map(|f| f.file_id).collect::<Vec<_>>(), [3, 1, 2]);
+    }
+
+    #[test]
     fn picker_lists_main_files_first_newest_first() {
-        let sorted = super::sort_for_picker(files());
+        let sorted = super::sort_for_picker(files(), false);
         let top: Vec<_> = sorted.iter().take(2).map(|f| (f.name.as_str(), f.category.as_deref())).collect();
         assert_eq!(top, [("Better Vests Remastered Standard", Some("MAIN")), ("Better Vests Remastered ATAK", Some("MAIN"))]);
         let old_kinds = [Some("OLD_VERSION"), Some("ARCHIVED")];

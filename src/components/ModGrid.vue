@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { sectionMods, LOOSE_ID, type Section } from "../modSections";
-import { fileLabel, fileMissing } from "../modFiles";
+import { fileLabel, fileMissing, missingFileNote } from "../modFiles";
 import {
   applyPack, refreshMods as rescanMods, publishPack, copyInviteLink, progressLine, checkPackUpdates, updatePack,
   updateStatusLine, isLinked, canPublish
@@ -502,7 +502,7 @@ async function refreshModsFromButton() {
             <div
               v-if="store.currentMode === 'Installed' && fileMissing(mod)"
               class="file-missing-corner"
-              title="Installed file unknown. Select the mod and use Set file."
+              :title="missingFileNote(mod)"
             >!</div>
             <div v-if="store.currentMode === 'Installed'" class="card-flags">
               <button

@@ -205,7 +205,11 @@ pub fn set_addon_states(mod_dir: &Path, states: &BTreeMap<String, bool>) -> Resu
         .as_object_mut()
         .ok_or_else(not_object)?;
     for (name, enabled) in states {
-        addons.insert(name.clone(), serde_json::json!({ "enabled": enabled }));
+        let entry = addons.entry(name.clone()).or_insert_with(|| serde_json::json!({}));
+        if !entry.is_object() {
+            *entry = serde_json::json!({});
+        }
+        entry.as_object_mut().ok_or_else(not_object)?.insert("enabled".to_string(), serde_json::json!(enabled));
     }
     let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| format!("Could not write {}: {}", path.display(), e))
@@ -332,6 +336,17 @@ mod tests {
             listed,
             vec![("a.pak".to_string(), 3), ("addons/b.pak".to_string(), 4)]
         );
+    }
+
+    #[test]
+    fn setting_addon_states_keeps_the_recorded_file() {
+        let dir = scratch("addon-states-file");
+        fs::create_dir_all(dir.join("addons")).unwrap();
+        fs::write(dir.join("addons").join("x.pak"), b"x").unwrap();
+        fs::write(dir.join("metadata.json"), br#"{"addons": {"x.pak": {"enabled": false, "file": {"file_id": 7}}}}"#).unwrap();
+        set_addon_states(&dir, &BTreeMap::from([("x.pak".to_string(), true)])).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("metadata.json")).unwrap()).unwrap();
+        assert_eq!(meta["addons"]["x.pak"], serde_json::json!({"enabled": true, "file": {"file_id": 7}}));
     }
 
     #[test]

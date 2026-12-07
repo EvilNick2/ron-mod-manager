@@ -26,9 +26,45 @@ export function fileLabel(mod: { name: string; installed_file?: NexusFile | null
   return [variant === file.name && variant === mod.name ? "" : variant, version].filter(Boolean).join(" ");
 }
 
-// An installed Nexus mod whose file was never recorded, so it can still be set
-export function fileMissing(mod: { is_online?: boolean; nexus_mod_id?: number | null; installed_file?: NexusFile | null }): boolean {
-  return !mod.is_online && !!mod.nexus_mod_id && !mod.installed_file;
+// Matches vfs::AddonInfo
+export interface AddonInfo {
+  filename: string;
+  enabled: boolean;
+  file?: NexusFile | null;
+}
+
+type FileMod = { is_online?: boolean; nexus_mod_id?: number | null; installed_file?: NexusFile | null; addons?: AddonInfo[] };
+
+// What of an installed Nexus mod has no file recorded, empty when nothing
+export function missingFileNote(mod: FileMod): string {
+  if (mod.is_online || !mod.nexus_mod_id) return "";
+  const addons = (mod.addons ?? []).filter((a) => !a.file).length;
+  const parts = [
+    mod.installed_file ? "" : "Installed file unknown.",
+    addons === 0 ? "" : addons === 1 ? "An addon's file is unknown." : `${addons} addons' files are unknown.`,
+  ].filter(Boolean);
+  return parts.length ? `${parts.join(" ")} Select the mod to set it.` : "";
+}
+
+export function fileMissing(mod: FileMod): boolean {
+  return missingFileNote(mod) !== "";
+}
+
+// "pakchunk9999-Mods_wound_P.pak" reads "wound". The game's pak naming carries nothing to tell addons apart.
+export function addonDisplayName(filename: string): string {
+  const name = filename
+    .replace(/\.pak$/i, "")
+    .replace(/^pakchunk\d+-/i, "")
+    .replace(/^Mods_/i, "")
+    .replace(/_P$/i, "")
+    .replace(/_/g, " ")
+    .trim();
+  return name || filename;
+}
+
+// "No Patches v4" for an addon file named after its mod
+export function addonFileLabel(modName: string, file: NexusFile): string {
+  return fileLabel({ name: modName, installed_file: file }) || file.name;
 }
 
 // "old version" for OLD_VERSION, nothing for MAIN since that is what most files are

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { refreshMods, isLinked } from "../packActions";
-import { categoryNote, copyLabel, fileLabel, variantName, type NexusFile } from "../modFiles";
+import { addonDisplayName, addonFileLabel, categoryNote, copyLabel, fileLabel, variantName, type NexusFile } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
 import { ref, computed, watch } from "vue";
@@ -90,6 +90,8 @@ const alsoIn = computed(() => {
 
 const fileChoices = ref<NexusFile[] | null>(null);
 const fileBusy = ref(false);
+// The addon the file picker is for, null for the mod's own file
+const pickerAddon = ref<string | null>(null);
 
 // A linked pack's files come from its creator
 const canSetFile = computed(() => {
@@ -97,7 +99,7 @@ const canSetFile = computed(() => {
   return !!mod && !mod.is_online && mod.nexus_mod_id != null && !(mod.pack && isLinked(mod.pack.pack_id));
 });
 
-watch(() => store.selectedMod?.id, () => { fileChoices.value = null; });
+watch(() => store.selectedMod?.id, () => { fileChoices.value = null; pickerAddon.value = null; });
 
 const installedFileText = computed(() => {
   const mod = store.selectedMod;
@@ -108,17 +110,38 @@ const installedFileText = computed(() => {
 });
 
 function choiceLabel(file: NexusFile): string {
-  const kind = file.category ? ` (${categoryNote(file) || "main"})` : "";
-  return `${variantName(store.selectedMod?.name ?? "", file)}${file.version ? ` v${file.version.replace(/^[vV]/, "")}` : ""}${kind}`;
+  return `${variantName(store.selectedMod?.name ?? "", file)}${file.version ? ` v${file.version.replace(/^[vV]/, "")}` : ""}`;
 }
 
-async function openFilePicker() {
+function choiceGroup(file: NexusFile): string {
+  switch (file.category) {
+    case "MAIN": return "Main files";
+    case "OPTIONAL": return "Optional files";
+    case "OLD_VERSION":
+    case "ARCHIVED": return "Old files";
+    default: return "Other files";
+  }
+}
+
+// The picker's files under their kind, groups in the order the backend sorted them
+const choiceGroups = computed(() => {
+  const groups = new Map<string, NexusFile[]>();
+  for (const f of fileChoices.value ?? []) {
+    const label = choiceGroup(f);
+    groups.set(label, [...(groups.get(label) ?? []), f]);
+  }
+  return [...groups].map(([label, files]) => ({ label, files }));
+});
+
+async function openFilePicker(addon: string | null = null) {
   const mod = store.selectedMod;
   if (!mod || fileBusy.value) return;
   errorMsg.value = "";
+  fileChoices.value = null;
+  pickerAddon.value = addon;
   fileBusy.value = true;
   try {
-    fileChoices.value = await invoke("list_mod_files", { modId: mod.nexus_mod_id }) as NexusFile[];
+    fileChoices.value = await invoke("list_mod_files", { modId: mod.nexus_mod_id, forAddon: addon !== null }) as NexusFile[];
   } catch (e: any) {
     errorMsg.value = "Could not list the mod's files on Nexus: " + e;
   } finally {
@@ -134,8 +157,13 @@ async function pickFile(event: Event) {
   errorMsg.value = "";
   fileBusy.value = true;
   try {
-    await invoke("set_mod_file", { key: mod.id, fileId });
+    if (pickerAddon.value === null) {
+      await invoke("set_mod_file", { key: mod.id, fileId });
+    } else {
+      await invoke("set_addon_file", { key: mod.id, filename: pickerAddon.value, fileId });
+    }
     fileChoices.value = null;
+    pickerAddon.value = null;
     await reselect(mod.id);
   } catch (e: any) {
     errorMsg.value = "Could not set the file: " + e;
@@ -253,22 +281,24 @@ const cleanDescription = computed(() => {
       <div class="detail-row" v-if="!store.selectedMod.is_online">
         <span class="detail-label">File</span>
         <span class="detail-value file-value">
-          <span v-if="fileBusy" class="file-loading">Loading files...</span>
+          <span v-if="fileBusy && pickerAddon === null" class="file-loading">Loading files...</span>
           <span v-else-if="store.selectedMod.installed_file" :title="store.selectedMod.installed_file.file_name">{{ installedFileText }}</span>
           <span v-else>Unknown</span>
           <button
-            v-if="canSetFile && !fileChoices && !fileBusy"
+            v-if="canSetFile && !(fileChoices && pickerAddon === null) && !fileBusy"
             class="edit-file-btn"
             :title="store.selectedMod.installed_file ? 'Change file' : 'Set file'"
-            @click="openFilePicker"
+            @click="openFilePicker()"
           >
             <Pencil :size="13" />
           </button>
         </span>
       </div>
-      <select v-if="fileChoices" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
+      <select v-if="fileChoices && pickerAddon === null" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
         <option value="">Which file is installed?</option>
-        <option v-for="f in fileChoices" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ choiceLabel(f) }}</option>
+        <optgroup v-for="g in choiceGroups" :key="g.label" :label="g.label">
+          <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ choiceLabel(f) }}</option>
+        </optgroup>
       </select>
       
       <div class="detail-row" v-if="store.selectedMod.pack">
@@ -359,7 +389,8 @@ const cleanDescription = computed(() => {
           <div v-if="!store.selectedMod.addons?.length" class="no-addons">
             No addons installed
           </div>
-          <div v-for="addon in store.selectedMod.addons" :key="addon.filename" class="addon-row" @contextmenu.prevent="!locked && toggleAddon(addon.filename, !addon.enabled)">
+          <template v-for="addon in store.selectedMod.addons" :key="addon.filename">
+          <div class="addon-row" :class="{ picking: fileChoices && pickerAddon === addon.filename }" @contextmenu.prevent="!locked && toggleAddon(addon.filename, !addon.enabled)">
             <span v-if="locked" class="addon-toggle addon-locked" :class="{ 'addon-enabled': addon.enabled }">
               <span class="addon-dot"></span>
             </span>
@@ -372,11 +403,31 @@ const cleanDescription = computed(() => {
             >
               <span class="addon-dot"></span>
             </button>
-            <span class="addon-name">{{ addon.filename.replace('.pak', '') }}</span>
+            <span class="addon-text">
+              <span class="addon-name" :title="addon.filename">{{ addonDisplayName(addon.filename) }}</span>
+              <span v-if="fileBusy && pickerAddon === addon.filename" class="addon-file">Loading files...</span>
+              <span v-else-if="addon.file" class="addon-file" :title="addon.file.file_name">{{ addonFileLabel(store.selectedMod.name, addon.file) }}</span>
+              <span v-else-if="store.selectedMod.nexus_mod_id != null" class="addon-file addon-file-unknown">File unknown</span>
+            </span>
+            <button
+              v-if="canSetFile && !fileBusy && !(fileChoices && pickerAddon === addon.filename)"
+              class="edit-file-btn"
+              :title="addon.file ? 'Change file' : 'Set file'"
+              @click="openFilePicker(addon.filename)"
+            >
+              <Pencil :size="13" />
+            </button>
             <button v-if="!locked" class="addon-delete" @click="deleteAddon(addon.filename)" title="Remove addon">
               <Trash2 :size="14" color="#ef4444" />
             </button>
           </div>
+          <select v-if="fileChoices && pickerAddon === addon.filename" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
+            <option value="">Pick a file</option>
+            <optgroup v-for="g in choiceGroups" :key="g.label" :label="g.label">
+          <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ choiceLabel(f) }}</option>
+        </optgroup>
+          </select>
+          </template>
           <button v-if="!locked" class="add-addon-btn" @click="pickAddonFile">
             <Plus :size="14" color="#22c55e" /> Add Addon
           </button>
@@ -740,6 +791,10 @@ const cleanDescription = computed(() => {
   background: rgba(255, 255, 255, 0.03);
 }
 
+.addon-row.picking {
+  background: rgba(255, 255, 255, 0.06);
+}
+
 .addon-toggle {
   background: none;
   border: none;
@@ -766,8 +821,26 @@ const cleanDescription = computed(() => {
   box-shadow: 0 0 8px rgba(34, 197, 94, 0.6);
 }
 
-.addon-name {
+.addon-text {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.addon-file {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.addon-file-unknown {
+  color: #facc15;
+}
+
+.addon-name {
   font-size: 0.85rem;
   color: var(--text-main);
   font-weight: 500;

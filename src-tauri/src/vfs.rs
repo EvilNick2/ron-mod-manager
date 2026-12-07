@@ -12,6 +12,9 @@ use crate::subscribe::{OpGuard, OpKind};
 pub struct AddonInfo {
     pub filename: String,
     pub enabled: bool,
+    /// The Nexus file the addon came from, when known
+    #[serde(default)]
+    pub file: Option<crate::api::NexusFile>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -150,16 +153,12 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
                     let ext = ap.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                     if ext == "pak" {
                         let filename = ap.file_name().unwrap().to_string_lossy().to_string();
-                        let addon_enabled = if let Ok(content) = fs::read_to_string(&metadata_path) {
-                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-                                parsed.get("addons")
-                                    .and_then(|a| a.get(&filename))
-                                    .and_then(|a| a.get("enabled"))
-                                    .and_then(|e| e.as_bool())
-                                    .unwrap_or(false)
-                            } else { false }
-                        } else { false };
-                        info.addons.push(AddonInfo { filename, enabled: addon_enabled });
+                        let entry = fs::read_to_string(&metadata_path).ok()
+                            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+                            .and_then(|parsed| parsed.get("addons")?.get(&filename).cloned());
+                        let enabled = entry.as_ref().and_then(|a| a.get("enabled")).and_then(|e| e.as_bool()).unwrap_or(false);
+                        let file = entry.as_ref().and_then(|a| a.get("file")).and_then(|f| serde_json::from_value(f.clone()).ok());
+                        info.addons.push(AddonInfo { filename, enabled, file });
                     }
                 }
             }
@@ -599,24 +598,89 @@ fn record_mod_file(mods_dir: &Path, key: &str, file: &crate::api::NexusFile) -> 
 pub async fn set_mod_file(app_handle: tauri::AppHandle, key: String, file_id: u64) -> Result<(), String> {
     let mods_dir = get_mods_dir(&app_handle)?;
     ensure_editable(&mods_dir, &key)?;
-    let nexus_id = scan_dir(&mods_dir).into_iter().find(|m| m.id == key).and_then(|m| m.nexus_mod_id)
-        .ok_or("This mod has no Nexus id")?;
-    let files = crate::api::fetch_mod_files("readyornot", nexus_id).await?;
-    let file = files.iter().find(|f| f.file_id == file_id).ok_or("That file is no longer listed on Nexus")?;
-    record_mod_file(&mods_dir, &key, file)
+    let file = listed_file(&mods_dir, &key, file_id).await?;
+    record_mod_file(&mods_dir, &key, &file)
 }
 
-/// Records the file for a mod with no file recorded when sole_main_file is sure of it. False when it is not, or the pack is busy.
-fn auto_record_file(mods_dir: &Path, m: &ModInfo, files: &[crate::api::NexusFile]) -> bool {
-    let Some(file) = crate::api::sole_main_file(files, &m.version) else { return false };
+async fn listed_file(mods_dir: &Path, key: &str, file_id: u64) -> Result<crate::api::NexusFile, String> {
+    let nexus_id = scan_dir(mods_dir).into_iter().find(|m| m.id == key).and_then(|m| m.nexus_mod_id)
+        .ok_or("This mod has no Nexus id")?;
+    let files = crate::api::fetch_mod_files("readyornot", nexus_id).await?;
+    files.into_iter().find(|f| f.file_id == file_id).ok_or_else(|| "That file is no longer listed on Nexus".to_string())
+}
+
+/// Changes one addon's entry in metadata.json and keeps the rest of it. Errors when there is no readable metadata.json.
+fn edit_addon_entry(mod_dir: &Path, filename: &str, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
+    let path = mod_dir.join("metadata.json");
+    let mut root: Value = fs::read_to_string(&path).ok().and_then(|c| serde_json::from_str(&c).ok())
+        .ok_or_else(|| format!("Could not read {}", path.display()))?;
+    let obj = root.as_object_mut().ok_or("metadata.json is not an object")?;
+    let addons = obj.entry("addons").or_insert_with(|| serde_json::json!({}));
+    if !addons.is_object() {
+        *addons = serde_json::json!({});
+    }
+    let entry = addons.as_object_mut().unwrap().entry(filename.to_string()).or_insert_with(|| serde_json::json!({}));
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    edit(entry.as_object_mut().unwrap());
+    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("Could not write {}: {}", path.display(), e))
+}
+
+/// Sets the file by hand for an addon added before files were recorded
+fn record_addon_file(mods_dir: &Path, key: &str, filename: &str, file: &crate::api::NexusFile) -> Result<(), String> {
+    ensure_editable(mods_dir, key)?;
+    let mod_dir = resolve_key(mods_dir, key)?;
+    if filename.contains(['/', '\\']) || !mod_dir.join("addons").join(filename).is_file() {
+        return Err(format!("Addon file not found: {}", filename));
+    }
+    let value = serde_json::to_value(file).map_err(|e| e.to_string())?;
+    edit_addon_entry(&mod_dir, filename, |e| { e.insert("file".to_string(), value); })?;
+    mark_dirty(mods_dir, key);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_addon_file(app_handle: tauri::AppHandle, key: String, filename: String, file_id: u64) -> Result<(), String> {
+    let mods_dir = get_mods_dir(&app_handle)?;
+    ensure_editable(&mods_dir, &key)?;
+    let file = listed_file(&mods_dir, &key, file_id).await?;
+    record_addon_file(&mods_dir, &key, &filename, &file)
+}
+
+/// A mod or addon with no file recorded that would be looked up
+fn files_unknown(m: &ModInfo) -> bool {
+    m.installed_file.is_none() || m.addons.iter().any(|a| a.file.is_none())
+}
+
+/// Records the files of a mod and its addons where sole_main_file and only_current_file are sure of them.
+/// Returns how many were recorded, none while the pack is busy.
+fn auto_record_file(mods_dir: &Path, m: &ModInfo, files: &[crate::api::NexusFile]) -> usize {
+    let main = crate::api::sole_main_file(files, &m.version);
+    // An addon only follows the main file the mod is known to be on
+    let for_addons = crate::api::only_current_file(files, &m.version)
+        .filter(|f| m.installed_file.as_ref().is_none_or(|known| known.file_id == f.file_id));
+    if main.is_none() && for_addons.is_none() {
+        return 0;
+    }
     let _op = match crate::packs::parse_key(&m.id) {
         Ok(crate::packs::KeyKind::Pack { pack_id, .. }) => match OpGuard::begin(&mods_dir.join(pack_id), OpKind::Local) {
             Some(op) => Some(op),
-            None => return false,
+            None => return 0,
         },
         _ => None,
     };
-    record_mod_file(mods_dir, &m.id, file).is_ok()
+    let mut set = 0;
+    if let (None, Some(file)) = (&m.installed_file, main) {
+        set += record_mod_file(mods_dir, &m.id, file).is_ok() as usize;
+    }
+    if let Some(file) = for_addons {
+        for addon in m.addons.iter().filter(|a| a.file.is_none()) {
+            set += record_addon_file(mods_dir, &m.id, &addon.filename, file).is_ok() as usize;
+        }
+    }
+    set
 }
 
 // Mods already looked up this session, so each refresh does not ask Nexus about them again
@@ -641,7 +705,7 @@ pub async fn fill_unknown_mod_files(app_handle: tauri::AppHandle) -> Result<usiz
     let mut set = 0;
     for m in scan_dir(&mods_dir) {
         let Some(nexus_id) = m.nexus_mod_id else { continue };
-        if m.installed_file.is_some() || m.version.is_empty() || ensure_editable(&mods_dir, &m.id).is_err() {
+        if !files_unknown(&m) || m.version.is_empty() || ensure_editable(&mods_dir, &m.id).is_err() {
             continue;
         }
         let first_look = FILE_LOOKUPS.lock().unwrap_or_else(|e| e.into_inner())
@@ -651,7 +715,7 @@ pub async fn fill_unknown_mod_files(app_handle: tauri::AppHandle) -> Result<usiz
             continue;
         }
         match crate::api::fetch_mod_files("readyornot", nexus_id).await {
-            Ok(files) => set += auto_record_file(&mods_dir, &m, &files) as usize,
+            Ok(files) => set += auto_record_file(&mods_dir, &m, &files),
             Err(e) => println!("[FILES] Could not list files for {}: {}", m.id, e),
         }
     }
@@ -2154,28 +2218,34 @@ pub async fn install_addon(app_handle: tauri::AppHandle, mod_id: String, archive
         return Err(format!("Unsupported addon format: .{}", extension));
     }
     
-    let metadata_path = mod_dir.join("metadata.json");
-    if let Ok(content) = std::fs::read_to_string(&metadata_path) {
-        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-            let addons_obj = parsed.as_object_mut()
-                .unwrap()
-                .entry("addons")
-                .or_insert_with(|| serde_json::json!({}));
-            
-            if let Some(obj) = addons_obj.as_object_mut() {
-                for fname in &added_files {
-                    obj.insert(fname.clone(), serde_json::json!({ "enabled": false }));
-                }
-            }
-            
-            if let Ok(json_str) = serde_json::to_string_pretty(&parsed) {
-                std::fs::write(&metadata_path, json_str).ok();
-            }
-        }
-    }
-    
+    // Best effort, a Nexus failure still adds the addon
+    let nexus_id = match parse_key(&mod_id) {
+        Ok(KeyKind::Loose(id)) | Ok(KeyKind::Pack { nexus_id: id, .. }) => Some(id),
+        Err(_) => None,
+    };
+    let files = match nexus_id {
+        Some(id) => crate::api::fetch_mod_files("readyornot", id).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let archive_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    record_added_addons(&mod_dir, &added_files, crate::api::match_file(&archive_name, &files));
+
     mark_dirty(&mods_dir, &mod_id);
     Ok(added_files)
+}
+
+/// A freshly added addon starts disabled, with the file it came from or none
+fn record_added_addons(mod_dir: &Path, added: &[String], file: Option<&crate::api::NexusFile>) {
+    let value = file.and_then(|f| serde_json::to_value(f).ok());
+    for fname in added {
+        edit_addon_entry(mod_dir, fname, |e| {
+            e.clear();
+            e.insert("enabled".to_string(), Value::Bool(false));
+            if let Some(v) = &value {
+                e.insert("file".to_string(), v.clone());
+            }
+        }).ok();
+    }
 }
 
 /// Copies the real game's folders into `fake`, each file a few bytes naming its path.
@@ -2265,18 +2335,8 @@ pub async fn toggle_addon(app_handle: tauri::AppHandle, mod_id: String, filename
         }
     }
     
-    let metadata_path = mod_dir.join("metadata.json");
-    if let Ok(content) = std::fs::read_to_string(&metadata_path) {
-        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(addons_obj) = parsed.get_mut("addons").and_then(|a| a.as_object_mut()) {
-                addons_obj.insert(filename.clone(), serde_json::json!({ "enabled": enable }));
-            }
-            if let Ok(json_str) = serde_json::to_string_pretty(&parsed) {
-                std::fs::write(&metadata_path, json_str).ok();
-            }
-        }
-    }
-    
+    edit_addon_entry(&mod_dir, &filename, |e| { e.insert("enabled".to_string(), Value::Bool(enable)); }).ok();
+
     mark_dirty(&mods_dir, &mod_id);
     Ok(())
 }
@@ -3537,7 +3597,7 @@ mod tests {
     #[test]
     fn the_only_main_file_is_recorded_on_its_own() {
         let m = own_pack("auto-file");
-        assert!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")));
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")), 1);
         assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["installed_file"]["file_id"], 5);
         assert!(crate::packs::read_manifest(&m.join("CS")).unwrap().published.unwrap().dirty);
     }
@@ -3545,10 +3605,79 @@ mod tests {
     #[test]
     fn no_file_is_recorded_for_an_older_install_or_a_busy_pack() {
         let m = own_pack("auto-file-skip");
-        assert!(!auto_record_file(&m, &vests(&m, "3"), &one_main("4")));
+        assert_eq!(auto_record_file(&m, &vests(&m, "3"), &one_main("4")), 0);
         let _busy = OpGuard::begin(&m.join("CS"), OpKind::Download).unwrap();
-        assert!(!auto_record_file(&m, &vests(&m, "4"), &one_main("4")));
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")), 0);
         assert!(read_json(&m.join("CS/3063/metadata.json")).get("installed_file").is_none());
+    }
+
+    #[test]
+    fn an_addon_takes_the_main_file_when_the_mod_has_no_other_current_file() {
+        let m = own_pack("auto-addon");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], None);
+        record_mod_file(&m, "CS/3063", &one_main("4")[0]).unwrap();
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")), 1);
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["addons"]["np.pak"]["file"]["file_id"], 5);
+    }
+
+    #[test]
+    fn an_addon_is_left_unknown_when_it_could_be_an_optional_file() {
+        let m = own_pack("auto-addon-optional");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], None);
+        let mut files = one_main("4");
+        files.push(optional_file());
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &files), 1, "only the mod's own file");
+        assert!(read_json(&m.join("CS/3063/metadata.json"))["addons"]["np.pak"].get("file").is_none());
+    }
+
+    #[test]
+    fn an_addon_does_not_follow_a_main_file_the_mod_is_not_on() {
+        let m = own_pack("auto-addon-other");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], None);
+        let mut older = one_main("4")[0].clone();
+        older.file_id = 4;
+        record_mod_file(&m, "CS/3063", &older).unwrap();
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")), 0);
+    }
+
+    fn optional_file() -> crate::api::NexusFile {
+        crate::api::NexusFile {
+            file_id: 11, name: "Vests No Patches".into(), version: Some("4".into()), category: Some("OPTIONAL".into()),
+            file_name: "Vests No Patches-3063-4-2.zip".into(), uploaded_timestamp: 2,
+        }
+    }
+
+    #[test]
+    fn setting_an_addon_file_keeps_its_state_and_marks_the_pack_changed() {
+        let m = own_pack("addon-file");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        edit_addon_entry(&m.join("CS/3063"), "np.pak", |e| { e.insert("enabled".into(), Value::Bool(true)); }).unwrap();
+        record_addon_file(&m, "CS/3063", "np.pak", &optional_file()).unwrap();
+        let addon = scan_dir(&m).into_iter().find(|x| x.id == "CS/3063").unwrap().addons.remove(0);
+        assert!(addon.enabled);
+        assert_eq!(addon.file.map(|f| f.file_id), Some(11));
+        assert!(crate::packs::read_manifest(&m.join("CS")).unwrap().published.unwrap().dirty);
+    }
+
+    #[test]
+    fn setting_a_file_for_a_missing_addon_is_refused() {
+        let m = own_pack("addon-file-missing");
+        assert!(record_addon_file(&m, "CS/3063", "gone.pak", &optional_file()).is_err());
+        assert!(record_addon_file(&m, "CS/3063", "../metadata.json", &optional_file()).is_err());
+    }
+
+    #[test]
+    fn re_adding_an_addon_replaces_its_file() {
+        let m = own_pack("addon-readd");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], Some(&optional_file()));
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["addons"]["np.pak"]["file"]["file_id"], 11);
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], None);
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["addons"]["np.pak"], serde_json::json!({"enabled": false}));
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["name"], "Vests");
     }
 
     #[test]
