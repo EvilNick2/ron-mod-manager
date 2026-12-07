@@ -5,7 +5,7 @@ import { categoryNote, copyLabel, fileLabel, variantName, type NexusFile } from 
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
 import { ref, computed, watch } from "vue";
-import { ExternalLink, Download, PackageSearch, X, Plus, Puzzle, Trash2 } from 'lucide-vue-next';
+import { ExternalLink, Download, PackageSearch, X, Plus, Puzzle, Trash2, Pencil } from 'lucide-vue-next';
 import PackDetails from './PackDetails.vue';
 
 const isToggling = ref(false);
@@ -98,6 +98,14 @@ const canSetFile = computed(() => {
 });
 
 watch(() => store.selectedMod?.id, () => { fileChoices.value = null; });
+
+const installedFileText = computed(() => {
+  const mod = store.selectedMod;
+  const file = mod?.installed_file;
+  if (!mod || !file) return "";
+  const note = categoryNote(file);
+  return (fileLabel(mod) || file.name) + (note ? ` (${note})` : "");
+});
 
 function choiceLabel(file: NexusFile): string {
   const kind = file.category ? ` (${categoryNote(file) || "main"})` : "";
@@ -244,16 +252,19 @@ const cleanDescription = computed(() => {
       </div>
       <div class="detail-row" v-if="!store.selectedMod.is_online">
         <span class="detail-label">File</span>
-        <span class="detail-value" v-if="store.selectedMod.installed_file" :title="store.selectedMod.installed_file.file_name">
-          {{ fileLabel(store.selectedMod) || store.selectedMod.installed_file.name }}<template v-if="categoryNote(store.selectedMod.installed_file)"> ({{ categoryNote(store.selectedMod.installed_file) }})</template>
+        <span class="detail-value file-value">
+          <span v-if="fileBusy" class="file-loading">Loading files...</span>
+          <span v-else-if="store.selectedMod.installed_file" :title="store.selectedMod.installed_file.file_name">{{ installedFileText }}</span>
+          <span v-else>Unknown</span>
+          <button
+            v-if="canSetFile && !fileChoices && !fileBusy"
+            class="edit-file-btn"
+            :title="store.selectedMod.installed_file ? 'Change file' : 'Set file'"
+            @click="openFilePicker"
+          >
+            <Pencil :size="13" />
+          </button>
         </span>
-        <span class="detail-value" v-else>Unknown</span>
-      </div>
-      <div class="detail-row" v-if="canSetFile && !fileChoices">
-        <span class="detail-label"></span>
-        <a href="#" class="also-in-link" :class="{ busy: fileBusy }" @click.prevent="openFilePicker">
-          {{ fileBusy ? "Loading files..." : store.selectedMod.installed_file ? "Change file" : "Set file" }}
-        </a>
       </div>
       <select v-if="fileChoices" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
         <option value="">Which file is installed?</option>
@@ -262,7 +273,7 @@ const cleanDescription = computed(() => {
       
       <div class="detail-row" v-if="store.selectedMod.pack">
         <span class="detail-label">Modpack</span>
-        <span class="detail-value">{{ store.selectedMod.pack.name }}<template v-if="store.selectedMod.pack.version"> {{ store.selectedMod.pack.version }}</template></span>
+        <span class="detail-value">{{ [store.selectedMod.pack.name, store.selectedMod.pack.version].filter(Boolean).join(" ") }}</span>
       </div>
       <div class="detail-row" v-if="alsoIn.length">
         <span class="detail-label">Also in</span>
@@ -557,9 +568,37 @@ const cleanDescription = computed(() => {
   text-decoration: underline;
 }
 
-.also-in-link.busy {
-  pointer-events: none;
+.file-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.file-loading {
   color: var(--text-muted);
+}
+
+.edit-file-btn {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: none;
+  padding: 0.15rem;
+  border-radius: 4px;
+  color: var(--text-muted);
+  cursor: pointer;
+  line-height: 0;
+  /* Lines up with the cap height of the value text, which sits above its line box centre */
+  transform: translateY(-2px);
+}
+
+.edit-file-btn svg {
+  display: block;
+}
+
+.edit-file-btn:hover {
+  color: var(--accent-primary);
+  background: var(--bg-hover);
 }
 
 .file-select {
