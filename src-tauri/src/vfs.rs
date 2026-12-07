@@ -397,7 +397,7 @@ fn replace_from_archive(mods_dir: &Path, paks_dir: Option<&Path>, mod_id: &str, 
         eprintln!("[VFS] {} keeps {} as .wav, the game will not play it", mod_id, failed);
     }
     if let Some(paks_dir) = paks_dir {
-        if let Err(e) = unlink_mod(paks_dir, mod_id) {
+        if let Err(e) = unlink_mod(mods_dir, paks_dir, mod_id) {
             return Err(abandon_staging(&staging, e));
         }
     }
@@ -491,12 +491,12 @@ pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: Str
 }
 
 #[cfg(unix)]
-fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(src, dst)
 }
 
 #[cfg(windows)]
-fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
 }
 
@@ -545,7 +545,13 @@ fn entry_present(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
-pub(crate) fn unlink_mod(paks_dir: &Path, key: &str) -> Result<usize, String> {
+/// Removes the key's pak links and the loose game files it placed. Returns how many were removed.
+pub(crate) fn unlink_mod(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<usize, String> {
+    let loose = crate::loose::undeploy(mods_dir, key)?;
+    unlink_paks(paks_dir, key).map(|paks| paks + loose)
+}
+
+fn unlink_paks(paks_dir: &Path, key: &str) -> Result<usize, String> {
     let prefix = link_prefix(key);
     let entries = match fs::read_dir(paks_dir) {
         Ok(e) => e,
@@ -574,6 +580,7 @@ pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
     if !mods_dir.exists() {
         return 0;
     }
+    let loose = crate::loose::sweep(mods_dir);
     let Ok(entries) = fs::read_dir(paks_dir) else {
         return 0;
     };
@@ -590,12 +597,15 @@ pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
             }
         }
     }
-    removed
+    removed + loose
 }
 
 #[cfg(windows)]
-pub(crate) fn sweep_orphans(_paks_dir: &Path, _mods_dir: &Path) -> usize {
-    0
+pub(crate) fn sweep_orphans(_paks_dir: &Path, mods_dir: &Path) -> usize {
+    if !mods_dir.exists() {
+        return 0;
+    }
+    crate::loose::sweep(mods_dir)
 }
 
 /// Sets the file by hand for a mod installed before files were recorded. A pack with the mod then has a change to publish.
@@ -774,18 +784,19 @@ pub(crate) fn enable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<
     if let Some(nexus_id) = nexus_id {
         for other in scan_dir(mods_dir) {
             if other.id != key && other.nexus_mod_id == Some(nexus_id) && parse_key(&other.id).is_ok() {
-                unlink_mod(paks_dir, &other.id)?;
+                unlink_mod(mods_dir, paks_dir, &other.id)?;
                 set_enabled_flag(&resolve_key(mods_dir, &other.id)?, false);
             }
         }
     }
 
-    unlink_mod(paks_dir, key)?;
+    unlink_mod(mods_dir, paks_dir, key)?;
     fs::create_dir_all(paks_dir).map_err(|e| format!("Failed to create Paks directory: {}", e))?;
 
-    let result = link_mod_files(&mod_dir, paks_dir, key);
+    let result = link_mod_files(&mod_dir, paks_dir, key)
+        .and_then(|_| crate::loose::deploy(mods_dir, paks_dir, key, &mod_dir).map(|_| ()));
     if let Err(e) = result {
-        let _ = unlink_mod(paks_dir, key);
+        let _ = unlink_mod(mods_dir, paks_dir, key);
         return Err(e);
     }
 
@@ -861,10 +872,15 @@ fn link_mod_files(mod_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), Stri
 
 // Rollback relinking: creates only the links that are gone, so a partly unlinked key is made whole.
 pub(crate) fn link_missing(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
-    for (src, link, addon) in planned_links(&resolve_key(mods_dir, key)?, paks_dir, key) {
+    let mod_dir = resolve_key(mods_dir, key)?;
+    for (src, link, addon) in planned_links(&mod_dir, paks_dir, key) {
         if !entry_present(&link) {
             create_planned(&src, &link, addon)?;
         }
+    }
+    // Deploying is all or nothing, so a record means every file is placed
+    if !crate::loose::is_deployed(mods_dir, key) {
+        crate::loose::deploy(mods_dir, paks_dir, key, &mod_dir)?;
     }
     Ok(())
 }
@@ -872,7 +888,7 @@ pub(crate) fn link_missing(mods_dir: &Path, paks_dir: &Path, key: &str) -> Resul
 fn disable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
     parse_key(key)?;
     let mod_dir = resolve_key(mods_dir, key)?;
-    unlink_mod(paks_dir, key)?;
+    unlink_mod(mods_dir, paks_dir, key)?;
     set_enabled_flag(&mod_dir, false);
     Ok(())
 }
@@ -946,7 +962,7 @@ fn relocate(
     let replaced_enabled = replaced && flag_enabled(&to);
     let aside = to.with_file_name(format!(".replaced-{}", uuid::Uuid::new_v4()));
 
-    let unlink = |key: &str| paks_dir.map_or(Ok(0), |p| unlink_mod(p, key));
+    let unlink = |key: &str| paks_dir.map_or(Ok(0), |p| unlink_mod(mods_dir, p, key));
     let restore = |moved: bool, parked: bool| {
         if moved {
             let _ = fs::rename(&to, &from);
@@ -1113,7 +1129,7 @@ fn apply_keys(mods_dir: &Path, paks_dir: &Path, keys: &[String]) -> Result<Apply
         if wanted.contains(&m.id) || parse_key(&m.id).is_err() {
             continue;
         }
-        let had_links = unlink_mod(paks_dir, &m.id)? > 0;
+        let had_links = unlink_mod(mods_dir, paks_dir, &m.id)? > 0;
         disable_key(mods_dir, paks_dir, &m.id)?;
         if had_links || m.enabled {
             summary.disabled += 1;
@@ -1186,7 +1202,7 @@ pub(crate) fn remove_pack_dir(mods_dir: &Path, paks_dir: Option<&Path>, pack_id:
             continue;
         }
         if let Some(paks_dir) = paks_dir {
-            unlink_mod(paks_dir, &key)?;
+            unlink_mod(mods_dir, paks_dir, &key)?;
         }
         if let Err(e) = clear_enabled_flag(&pack_dir.join(&name)) {
             eprintln!("[VFS] Could not turn off {} before deleting it: {}", key, e);
@@ -2052,7 +2068,7 @@ pub(crate) fn swap_pack(mods_dir: &Path, paks_dir: &Path, staging: &Path, staged
     let old_dir = mods_dir.join(pack_folder_name(mods_dir, pack_id));
     let mut linked: Vec<String> = Vec::new();
     for key in &old_keys {
-        match unlink_mod(paks_dir, key) {
+        match unlink_mod(mods_dir, paks_dir, key) {
             Ok(0) => {}
             Ok(_) => linked.push(key.clone()),
             Err(e) => {
@@ -2124,7 +2140,7 @@ pub(crate) fn finish_import(archive: &PackArchive, plan: ImportPlan, mods_dir: &
     for m in &plan.superseded {
         let dir = mods_dir.join(&m.key);
         superseded_ids.push(m.key.clone());
-        if unlink_mod(paks_dir, &m.key).is_err() || fs::remove_dir_all(&dir).is_err() {
+        if unlink_mod(mods_dir, paks_dir, &m.key).is_err() || fs::remove_dir_all(&dir).is_err() {
             failed_deletes.push(dir.display().to_string());
         }
     }
@@ -2603,13 +2619,65 @@ mod tests {
         ]);
     }
 
+    // mods and a game whose Paks folder is where the manager expects, and a mod with a pak and voice lines
+    fn loose_setup(name: &str, key: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = scratch(name);
+        let (m, game) = (root.join("mods"), root.join("game"));
+        let p = game.join("ReadyOrNot/Content/Paks");
+        fs::create_dir_all(&p).unwrap();
+        put(&m, &format!("{}/a.pak", key), b"pak");
+        put(&m, &format!("{}/SWATJudge/x.ogg", key), b"ogg");
+        put(&m, &format!("{}/metadata.json", key),
+            br#"{"name": "Aussie Judge", "deploy": [{"from": "SWATJudge", "to": "ReadyOrNot/Content/VO_MOD/SWATJudge"}]}"#);
+        (m, game, p)
+    }
+
+    #[test]
+    fn enabling_places_loose_files_and_disabling_removes_them() {
+        let (m, game, p) = loose_setup("loose-toggle", "183");
+        let voice = game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/x.ogg");
+        enable_key(&m, &p, "183").unwrap();
+        assert_eq!(fs::read(&voice).unwrap(), b"ogg");
+        assert!(p.join("183_a.pak").symlink_metadata().is_ok());
+        disable_key(&m, &p, "183").unwrap();
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD").exists());
+        assert!(p.join("183_a.pak").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn a_loose_conflict_stops_the_enable_and_links_nothing() {
+        let (m, _game, p) = loose_setup("loose-enable-conflict", "183");
+        put(&m, "184/b.pak", b"pak");
+        put(&m, "184/SWATJudge/x.ogg", b"other");
+        put(&m, "184/metadata.json", br#"{"deploy": [{"from": "SWATJudge", "to": "ReadyOrNot/Content/VO_MOD/SWATJudge"}]}"#);
+        enable_key(&m, &p, "183").unwrap();
+        let err = enable_key(&m, &p, "184").unwrap_err();
+        assert!(err.contains("Aussie Judge"), "{err}");
+        assert!(p.join("184_b.pak").symlink_metadata().is_err());
+        assert!(!flag_enabled(&m.join("184")));
+    }
+
+    #[test]
+    fn enabling_a_pack_copy_moves_the_loose_files_over() {
+        let (m, game, p) = loose_setup("loose-swap", "183");
+        put(&m, "P/183/a.pak", b"pak");
+        put(&m, "P/183/SWATJudge/x.ogg", b"pack ogg");
+        put(&m, "P/183/metadata.json", br#"{"deploy": [{"from": "SWATJudge", "to": "ReadyOrNot/Content/VO_MOD/SWATJudge"}]}"#);
+        write_manifest(&m.join("P"), &PackManifest { pack_id: "P".into(), name: "P".into(), mod_ids: vec!["183".into()], ..Default::default() }).unwrap();
+        enable_key(&m, &p, "183").unwrap();
+        enable_key(&m, &p, "P/183").unwrap();
+        assert_eq!(fs::read(game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/x.ogg")).unwrap(), b"pack ogg");
+        assert!(!crate::loose::is_deployed(&m, "183") && crate::loose::is_deployed(&m, "P/183"));
+        assert!(!flag_enabled(&m.join("183")));
+    }
+
     #[test]
     fn unlink_mod_matches_whole_prefixes_only() {
         let p = scratch("paks");
         for f in ["12_a.pak", "12_addon_b.pak", "123_a.pak", "pakchunk0-Windows.pak",
                   "Casual-Shitters.3063_x.pak", "3063_x.pak"] { fs::write(p.join(f), b"x").unwrap(); }
-        assert_eq!(unlink_mod(&p, "12").unwrap(), 2);
-        assert_eq!(unlink_mod(&p, "Casual-Shitters/3063").unwrap(), 1);
+        assert_eq!(unlink_paks(&p, "12").unwrap(), 2);
+        assert_eq!(unlink_paks(&p, "Casual-Shitters/3063").unwrap(), 1);
         let mut left: Vec<_> = fs::read_dir(&p).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["123_a.pak", "3063_x.pak", "pakchunk0-Windows.pak"]);
@@ -2621,7 +2689,7 @@ mod tests {
         let p = scratch("dangling");
         std::os::unix::fs::symlink(p.join("gone.pak"), p.join("5543_gone.pak")).unwrap();
         assert!(entry_present(&p.join("5543_gone.pak")));
-        assert_eq!(unlink_mod(&p, "5543").unwrap(), 1);
+        assert_eq!(unlink_paks(&p, "5543").unwrap(), 1);
     }
 
     #[test]

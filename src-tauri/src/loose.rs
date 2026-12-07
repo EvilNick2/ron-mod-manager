@@ -207,6 +207,212 @@ fn find_dir(base: &Path, name: &str, depth: usize) -> Option<PathBuf> {
     dirs.iter().find_map(|d| find_dir(d, name, depth - 1))
 }
 
+/// What deploying a mod's loose files created, kept in `<mods_dir>/.deployed` so they can be removed.
+/// Written before anything is created, so a crash leaves a record of every path that may exist.
+#[derive(Serialize, Deserialize, Default, Debug)]
+struct Deployed {
+    key: String,
+    links: Vec<DeployedLink>,
+    // Folders made for the links, outermost first
+    dirs: Vec<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct DeployedLink {
+    path: PathBuf,
+    size: u64,
+}
+
+const RECORDS: &str = ".deployed";
+
+fn record_path(mods_dir: &Path, key: &str) -> PathBuf {
+    mods_dir.join(RECORDS).join(format!("{}.json", key.replace('/', ".")))
+}
+
+fn read_record(path: &Path) -> Option<Deployed> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+fn all_records(mods_dir: &Path) -> Vec<(PathBuf, Deployed)> {
+    let Ok(entries) = fs::read_dir(mods_dir.join(RECORDS)) else { return Vec::new() };
+    entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter_map(|p| read_record(&p).map(|r| (p, r)))
+        .collect()
+}
+
+/// The game root for a Paks folder at `<root>/ReadyOrNot/Content/Paks`
+pub(crate) fn game_root_for(paks_dir: &Path) -> Option<PathBuf> {
+    let tail: Vec<String> = paks_dir.components().rev().take(3).map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    (tail == ["paks", "content", "readyornot"]).then(|| paks_dir.ancestors().nth(3).map(Path::to_path_buf)).flatten()
+}
+
+/// The rules in a mod folder's metadata.json
+pub(crate) fn mod_rules(mod_dir: &Path) -> Vec<DeployRule> {
+    fs::read_to_string(mod_dir.join("metadata.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .and_then(|m| serde_json::from_value(m.get("deploy")?.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// A rule's folders are relative, stay inside the mod and the game, and keep out of Paks, which has its own links
+fn check_rule(rule: &DeployRule) -> Result<(PathBuf, PathBuf), String> {
+    let bad = |what: &str| format!("The game files rule {} to {} has a bad {} path", rule.from, rule.to, what);
+    let from = crate::subscribe::safe_rel_path(&rule.from).map_err(|_| bad("mod"))?;
+    let to = crate::subscribe::safe_rel_path(&rule.to).map_err(|_| bad("game"))?;
+    let lower: Vec<String> = to.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    if lower.starts_with(&["readyornot".to_string(), "content".to_string(), "paks".to_string()]) {
+        return Err(bad("game"));
+    }
+    Ok((from, to))
+}
+
+/// Every (mod file, game path) pair the rules place
+fn planned(mod_dir: &Path, game_root: &Path, rules: &[DeployRule]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let files = loose_files(mod_dir);
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for rule in rules {
+        let (from, to) = check_rule(rule)?;
+        let base = mod_dir.join(&from);
+        for file in files.iter().filter(|f| f.starts_with(&base)) {
+            let dst = game_root.join(&to).join(file.strip_prefix(&base).unwrap_or(file));
+            if out.iter().any(|(_, d)| d == &dst) {
+                return Err(format!("Two of the mod's files would go to {}", dst.display()));
+            }
+            out.push((file.clone(), dst));
+        }
+    }
+    Ok(out)
+}
+
+fn mod_name(mods_dir: &Path, key: &str) -> String {
+    crate::packs::resolve_key(mods_dir, key)
+        .ok()
+        .and_then(|d| crate::vfs::read_meta(&d))
+        .and_then(|m| m.get("name")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| key.to_string())
+}
+
+/// Places the mod's loose files in the game by its deploy rules. Nothing is left behind on an error.
+/// Returns how many files were placed.
+pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path) -> Result<usize, String> {
+    let rules = mod_rules(mod_dir);
+    if rules.is_empty() {
+        return Ok(0);
+    }
+    let game_root = game_root_for(paks_dir).ok_or("The game folder is not set, so game files cannot be placed")?;
+    let plan = planned(mod_dir, &game_root, &rules)?;
+    let others = all_records(mods_dir);
+    for (_, dst) in &plan {
+        if dst.symlink_metadata().is_err() {
+            continue;
+        }
+        let rel = dst.strip_prefix(&game_root).unwrap_or(dst).display();
+        return Err(match others.iter().find(|(_, r)| r.key != key && r.links.iter().any(|l| &l.path == dst)) {
+            Some((_, r)) => format!("{} is already placed by {}. Turn that mod off first.", rel, mod_name(mods_dir, &r.key)),
+            None => format!("{} is already in the game folder. The manager does not replace game files yet.", rel),
+        });
+    }
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for (_, dst) in &plan {
+        let mut missing: Vec<PathBuf> = dst.ancestors().skip(1).take_while(|d| *d != game_root && !d.exists()).map(Path::to_path_buf).collect();
+        missing.reverse();
+        for d in missing {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    let record = Deployed {
+        key: key.to_string(),
+        links: plan.iter().map(|(src, dst)| DeployedLink { path: dst.clone(), size: fs::metadata(src).map(|m| m.len()).unwrap_or(0) }).collect(),
+        dirs: dirs.clone(),
+    };
+    let path = record_path(mods_dir, key);
+    fs::create_dir_all(path.parent().unwrap()).map_err(|e| format!("Could not record game files: {}", e))?;
+    fs::write(&path, serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Could not record game files: {}", e))?;
+
+    let place = || -> Result<(), String> {
+        for d in &dirs {
+            fs::create_dir(d).map_err(|e| format!("Could not create {}: {}", d.display(), e))?;
+        }
+        for (src, dst) in &plan {
+            crate::vfs::create_link(src, dst).map_err(|e| format!("Could not place {}: {}", dst.display(), e))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = place() {
+        let _ = undeploy(mods_dir, key);
+        return Err(e);
+    }
+    Ok(plan.len())
+}
+
+// A path is removed only while it still is the link this manager made
+#[cfg(unix)]
+fn is_ours(link: &DeployedLink, mods_dir: &Path) -> bool {
+    link.path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+        && fs::read_link(&link.path).is_ok_and(|t| t.starts_with(mods_dir))
+}
+
+// A hard link or copy cannot be told from a game file, its size is the best check
+#[cfg(windows)]
+fn is_ours(link: &DeployedLink, _mods_dir: &Path) -> bool {
+    fs::symlink_metadata(&link.path).is_ok_and(|m| m.is_file() && m.len() == link.size)
+}
+
+fn undeploy_record(mods_dir: &Path, record_file: &Path, record: &Deployed) -> Result<usize, String> {
+    let mut removed = 0;
+    for link in &record.links {
+        if !is_ours(link, mods_dir) {
+            continue;
+        }
+        fs::remove_file(&link.path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32)) {
+                "Close Ready or Not and try again".to_string()
+            } else {
+                format!("Could not remove {}: {}", link.path.display(), e)
+            }
+        })?;
+        removed += 1;
+    }
+    // Innermost first, and only while empty, so nothing the game or the user put there goes
+    for dir in record.dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    fs::remove_file(record_file).map_err(|e| format!("Could not update the game files record: {}", e))?;
+    Ok(removed)
+}
+
+/// Removes the loose files deploy placed for key. Returns how many were removed.
+pub(crate) fn undeploy(mods_dir: &Path, key: &str) -> Result<usize, String> {
+    let path = record_path(mods_dir, key);
+    match read_record(&path) {
+        Some(record) => undeploy_record(mods_dir, &path, &record),
+        None => Ok(0),
+    }
+}
+
+pub(crate) fn is_deployed(mods_dir: &Path, key: &str) -> bool {
+    record_path(mods_dir, key).exists()
+}
+
+/// Removes the game files of mods whose folder is gone. Returns how many files were removed.
+pub(crate) fn sweep(mods_dir: &Path) -> usize {
+    let mut removed = 0;
+    for (path, record) in all_records(mods_dir) {
+        let gone = crate::packs::resolve_key(mods_dir, &record.key).map_or(true, |d| !d.is_dir());
+        if gone {
+            removed += undeploy_record(mods_dir, &path, &record).unwrap_or(0);
+        }
+    }
+    removed
+}
+
 /// Guessed rules for a mod's loose files, for the user to confirm or change
 #[tauri::command]
 pub fn guess_deploy_rules(app_handle: tauri::AppHandle, key: String) -> Result<Vec<DeployRule>, String> {
@@ -315,6 +521,129 @@ mod tests {
         put(&m, "Mod/Content/VO/SWATJudge/a.ogg", b"x");
         put(&m, "Mod/Content/VO/SWATAlpha/a.ogg", b"x");
         assert_eq!(guess_rules(&m, &g), [rule("Mod/Content/VO", "ReadyOrNot/Content/VO_MOD")]);
+    }
+
+    // A mods folder and a game whose Paks folder sits where the manager expects
+    fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = scratch(name);
+        let (mods, game) = (root.join("mods"), root.join("game"));
+        let paks = game.join("ReadyOrNot/Content/Paks");
+        fs::create_dir_all(&paks).unwrap();
+        fs::create_dir_all(game.join("ReadyOrNot/Content/Movies")).unwrap();
+        put(&game, "ReadyOrNot/Content/Movies/intro.bk2", b"game file");
+        fs::create_dir_all(&mods).unwrap();
+        (mods, game, paks)
+    }
+
+    fn judge(mods: &Path, key: &str, to: &str) -> PathBuf {
+        let dir = mods.join(key);
+        put(&dir, "AUSSIE/SWATJudge/a.ogg", b"aa");
+        put(&dir, "AUSSIE/SWATJudge/sub/b.ogg", b"bbb");
+        put(&dir, "AUSSIE/readme.txt", b"x");
+        let meta = serde_json::json!({"name": format!("Judge {}", key), "deploy": [{"from": "AUSSIE/SWATJudge", "to": to}]});
+        fs::write(dir.join("metadata.json"), meta.to_string()).unwrap();
+        dir
+    }
+
+    fn game_tree(game: &Path) -> Vec<String> {
+        let mut out: Vec<String> = walkdir::WalkDir::new(game).into_iter().filter_map(Result::ok)
+            .map(|e| e.path().strip_prefix(game).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn game_root_is_three_up_from_paks() {
+        assert_eq!(game_root_for(Path::new("/g/ReadyOrNot/Content/Paks")), Some(PathBuf::from("/g")));
+        assert_eq!(game_root_for(Path::new("/tmp/paks")), None);
+    }
+
+    #[test]
+    fn deploy_then_undeploy_leaves_the_game_as_it_was() {
+        let (mods, game, paks) = setup("deploy-round");
+        let dir = judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        let before = game_tree(&game);
+        assert_eq!(deploy(&mods, &paks, "183", &dir).unwrap(), 2);
+        assert_eq!(fs::read(game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/sub/b.ogg")).unwrap(), b"bbb");
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/readme.txt").exists());
+        assert!(is_deployed(&mods, "183"));
+        assert_eq!(undeploy(&mods, "183").unwrap(), 2);
+        assert_eq!(game_tree(&game), before);
+        assert!(!is_deployed(&mods, "183"));
+    }
+
+    #[test]
+    fn a_game_file_in_the_way_stops_the_deploy_and_leaves_nothing() {
+        let (mods, game, paks) = setup("deploy-game-file");
+        let dir = mods.join("50");
+        put(&dir, "Movies/intro.bk2", b"mod");
+        put(&dir, "Movies/new.bk2", b"mod");
+        fs::write(dir.join("metadata.json"), r#"{"deploy": [{"from": "Movies", "to": "ReadyOrNot/Content/Movies"}]}"#).unwrap();
+        let before = game_tree(&game);
+        let err = deploy(&mods, &paks, "50", &dir).unwrap_err();
+        assert!(err.contains("ReadyOrNot/Content/Movies/intro.bk2") && err.contains("game folder"), "{err}");
+        assert_eq!(game_tree(&game), before);
+        assert_eq!(fs::read(game.join("ReadyOrNot/Content/Movies/intro.bk2")).unwrap(), b"game file");
+        assert!(!is_deployed(&mods, "50"));
+    }
+
+    #[test]
+    fn two_mods_on_one_file_conflict_by_name() {
+        let (mods, game, paks) = setup("deploy-conflict");
+        let first = judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        let second = judge(&mods, "184", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        deploy(&mods, &paks, "183", &first).unwrap();
+        let err = deploy(&mods, &paks, "184", &second).unwrap_err();
+        assert!(err.contains("Judge 183"), "{err}");
+        assert!(!is_deployed(&mods, "184"));
+        assert_eq!(undeploy(&mods, "183").unwrap(), 2);
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD").exists());
+    }
+
+    #[test]
+    fn a_bad_rule_is_refused() {
+        let (mods, _game, paks) = setup("deploy-bad");
+        for to in ["../outside", "/etc", "ReadyOrNot/Content/Paks/x", "readyornot/content/paks"] {
+            let dir = judge(&mods, "183", to);
+            assert!(deploy(&mods, &paks, "183", &dir).is_err(), "{to}");
+            assert!(!is_deployed(&mods, "183"));
+        }
+    }
+
+    #[test]
+    fn a_folder_the_game_made_meanwhile_is_kept() {
+        let (mods, game, paks) = setup("deploy-shared-dir");
+        let dir = judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        deploy(&mods, &paks, "183", &dir).unwrap();
+        put(&game, "ReadyOrNot/Content/VO_MOD/SWATAlpha/x.ogg", b"user");
+        undeploy(&mods, "183").unwrap();
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD/SWATJudge").exists());
+        assert!(game.join("ReadyOrNot/Content/VO_MOD/SWATAlpha/x.ogg").exists());
+    }
+
+    #[test]
+    fn a_file_that_replaced_our_link_is_left_alone() {
+        let (mods, game, paks) = setup("deploy-replaced");
+        let dir = judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        deploy(&mods, &paks, "183", &dir).unwrap();
+        let a = game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/a.ogg");
+        fs::remove_file(&a).unwrap();
+        fs::write(&a, b"from a game update").unwrap();
+        assert_eq!(undeploy(&mods, "183").unwrap(), 1);
+        assert_eq!(fs::read(&a).unwrap(), b"from a game update");
+    }
+
+    #[test]
+    fn sweep_removes_files_of_deleted_mods() {
+        let (mods, game, paks) = setup("deploy-sweep");
+        let dir = judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        let kept = judge(&mods, "200", "ReadyOrNot/Content/VO_MOD/SWATAlpha");
+        deploy(&mods, &paks, "183", &dir).unwrap();
+        deploy(&mods, &paks, "200", &kept).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(sweep(&mods), 2);
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD/SWATJudge").exists());
+        assert!(is_deployed(&mods, "200") && !is_deployed(&mods, "183"));
     }
 
     fn write_wav(path: &Path, spec: hound::WavSpec, frames: usize) {
