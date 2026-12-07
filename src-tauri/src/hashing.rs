@@ -215,9 +215,46 @@ pub fn set_addon_states(mod_dir: &Path, states: &BTreeMap<String, bool>) -> Resu
     fs::write(&path, text).map_err(|e| format!("Could not write {}: {}", path.display(), e))
 }
 
+/// The Nexus file ids in a mod's metadata.json: "" for the mod's own file, then each addon's pak name
+pub fn recorded_files(meta: Option<&serde_json::Value>) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let Some(meta) = meta else { return out };
+    let id = |v: Option<&serde_json::Value>| v.and_then(|f| f.get("file_id")).and_then(|i| i.as_u64());
+    if let Some(i) = id(meta.get("installed_file")) {
+        out.insert(String::new(), i);
+    }
+    if let Some(addons) = meta.get("addons").and_then(|a| a.as_object()) {
+        for (name, entry) in addons {
+            if let Some(i) = id(entry.get("file")) {
+                out.insert(name.clone(), i);
+            }
+        }
+    }
+    out
+}
+
+/// mod_hash for a mod folder on disk, with the Nexus files its metadata.json records
+pub fn dir_mod_hash(mod_dir: &Path, files: &[FileEntry]) -> String {
+    mod_hash_with_files(
+        files.iter().map(|f| (f.path.as_str(), f.sha256.as_str())),
+        &addon_states(mod_dir),
+        &recorded_files(read_metadata(mod_dir).as_ref()),
+    )
+}
+
 pub fn mod_hash<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
     addons: &BTreeMap<String, bool>,
+) -> String {
+    mod_hash_with_files(files, addons, &BTreeMap::new())
+}
+
+/// metadata.json is left out of the hash, so the Nexus files it records go in here. Changing one is then
+/// a change to publish, and subscribers fetch the new metadata.json. A mod with none hashes as before.
+pub fn mod_hash_with_files<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    addons: &BTreeMap<String, bool>,
+    recorded: &BTreeMap<String, u64>,
 ) -> String {
     let mut files: Vec<(&str, &str)> = files
         .into_iter()
@@ -231,6 +268,11 @@ pub fn mod_hash<'a>(
     for (name, enabled) in addons {
         let state = if *enabled { "on" } else { "off" };
         text.push_str(&format!("addon\t{}\t{}\n", name, state));
+    }
+    for (name, id) in recorded {
+        if name.is_empty() || addons.contains_key(name) {
+            text.push_str(&format!("nexus_file\t{}\t{}\n", name, id));
+        }
     }
     sha256_bytes(text.as_bytes())
 }
@@ -307,6 +349,33 @@ mod tests {
             &addons,
         );
         assert_ne!(plain, nested_meta);
+    }
+
+    #[test]
+    fn mod_hash_sees_the_recorded_nexus_files() {
+        let a = sha256_bytes(b"abc");
+        let addons = BTreeMap::from([("x.pak".to_string(), true)]);
+        let none = mod_hash([("a.pak", a.as_str())], &addons);
+        assert_eq!(none, mod_hash_with_files([("a.pak", a.as_str())], &addons, &BTreeMap::new()));
+        let main = BTreeMap::from([(String::new(), 7)]);
+        let other_main = BTreeMap::from([(String::new(), 8)]);
+        let addon = BTreeMap::from([("x.pak".to_string(), 9)]);
+        let gone_addon = BTreeMap::from([("y.pak".to_string(), 9)]);
+        let hash = |r| mod_hash_with_files([("a.pak", a.as_str())], &addons, r);
+        assert_ne!(hash(&main), none);
+        assert_ne!(hash(&main), hash(&other_main));
+        assert_ne!(hash(&addon), none);
+        assert_eq!(hash(&gone_addon), none, "an addon no longer on disk");
+    }
+
+    #[test]
+    fn recorded_files_reads_the_mod_and_its_addons() {
+        let meta = serde_json::json!({
+            "installed_file": {"file_id": 7},
+            "addons": {"x.pak": {"enabled": true, "file": {"file_id": 9}}, "y.pak": {"enabled": false}},
+        });
+        assert_eq!(recorded_files(Some(&meta)), BTreeMap::from([(String::new(), 7), ("x.pak".to_string(), 9)]));
+        assert!(recorded_files(None).is_empty());
     }
 
     #[test]

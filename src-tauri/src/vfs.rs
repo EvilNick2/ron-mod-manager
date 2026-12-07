@@ -1237,7 +1237,7 @@ fn write_fork_changelog(pack_dir: &Path, source: &PackManifest, staged: &Path) {
                 Some(record) => record.hash.clone(),
                 None => {
                     let files = crate::hashing::hash_mod_files_cached(&dir, id, &source.local_hashes, &mut BTreeMap::new(), &mut |_| {})?;
-                    crate::hashing::mod_hash(files.iter().map(|f| (f.path.as_str(), f.sha256.as_str())), &crate::hashing::addon_states(&dir))
+                    crate::hashing::dir_mod_hash(&dir, &files)
                 }
             };
             base.mods.insert(id.clone(), crate::packs::ModState { name, version: meta_version(meta.as_ref()), hash, nexus_mod_id: id.parse().ok() });
@@ -1837,7 +1837,8 @@ pub(crate) fn plan_import(archive: &PackArchive, mods_dir: &Path) -> Result<Impo
     for (id, meta) in &archive.folders {
         if on_disk.contains(id) {
             let disk_meta = plan.installed.as_ref().and_then(|d| read_meta(&d.join(id)));
-            if meta_version(disk_meta.as_ref()) != meta_version(meta.as_ref()) {
+            let files = |m: &Option<Value>| crate::hashing::recorded_files(m.as_ref());
+            if meta_version(disk_meta.as_ref()) != meta_version(meta.as_ref()) || files(&disk_meta) != files(meta) {
                 plan.changed.push(mod_ref(key(id), id, meta.as_ref()));
             }
         } else {
@@ -3047,6 +3048,20 @@ mod tests {
         import_from_archive(&z.join("v15.zip"), &m, &p, &mut |_| {}).unwrap();
         assert_eq!(fs::read(m.join("notes/readme.txt")).unwrap(), b"keep");
         assert_eq!(names(&m), ["CS", "notes"]);
+    }
+
+    #[test]
+    fn import_preview_counts_a_switched_file_at_the_same_version_as_changed() {
+        let m = own_pack("import-file");
+        let low = serde_json::json!({"name": "Vests", "version": "4", "installed_file": {"file_id": 1}});
+        fs::write(m.join("CS/3063/metadata.json"), low.to_string()).unwrap();
+        let archive = |meta: Value| PackArchive {
+            pack: PackRef { pack_id: "CS".into(), name: "Casual Shitters".into(), version: None },
+            folders: vec![("3063".into(), Some(meta))],
+        };
+        assert!(plan_import(&archive(low.clone()), &m).unwrap().changed.is_empty());
+        let ultra = serde_json::json!({"name": "Vests", "version": "4", "installed_file": {"file_id": 2}});
+        assert_eq!(plan_import(&archive(ultra), &m).unwrap().changed.len(), 1);
     }
 
     #[test]

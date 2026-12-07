@@ -2238,6 +2238,33 @@ mod tests {
         assert!(no_staging(&mods));
     }
 
+    #[test]
+    fn update_fetches_only_the_metadata_when_a_mods_file_was_set() {
+        let w = World::new();
+        let manifest = remote_fixture(&w, &base_mods());
+        let (mods, paks) = (scratch("sub-file-set"), scratch("sub-file-set-paks"));
+        add(&w, &mods, &paks).unwrap();
+        let pack_dir = mods.join(PACK);
+
+        let mut next = manifest.clone();
+        next.version = "1.1".into();
+        let vests = &mut next.mods[0];
+        let meta = r#"{"name":"Better Vests","installed_file":{"file_id":7,"name":"ATAK","version":"8","category":"MAIN","file_name":"atak.zip","uploaded_timestamp":1}}"#;
+        let entry = vests.files.iter_mut().find(|f| f.path == "metadata.json").unwrap();
+        (entry.sha256, entry.size) = (w.owner.store_blob(meta.as_bytes()), meta.len() as u64);
+        let recorded = hashing::recorded_files(serde_json::from_str(meta).ok().as_ref());
+        vests.hash = hashing::mod_hash_with_files(vests.files.iter().map(|f| (f.path.as_str(), f.sha256.as_str())), &vests.addons, &recorded);
+        assert_ne!(vests.hash, manifest.mods[0].hash);
+        set_remote(&w, &next);
+
+        let before = w.downloads();
+        let summary = update(&w, &mods, &paks, false, &[]).unwrap();
+        assert_eq!((w.downloads() - before, summary.changed), (1, 1));
+        let got: Value = serde_json::from_str(&fs::read_to_string(pack_dir.join("3063/metadata.json")).unwrap()).unwrap();
+        assert_eq!(got["installed_file"]["file_id"], 7);
+        assert_eq!(fs::read(pack_dir.join("3063").join(A_PAK)).unwrap(), b"vests-v1");
+    }
+
     // Pack-A is a local pack, active and linked. The linked pack has 3063 on and 3311 off.
     fn two_packs(name: &str) -> (World, PathBuf, PathBuf) {
         let w = World::new();
