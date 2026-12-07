@@ -113,6 +113,8 @@ pub fn run() {
             vfs::fill_unknown_mod_files,
             vfs::set_addon_file,
             loose::guess_deploy_rules,
+            loose::game_file_backups,
+            loose::restore_all_game_files,
             api::list_mod_files,
             vfs::toggle_mod,
             vfs::pick_mod_archive,

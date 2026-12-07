@@ -522,6 +522,81 @@ fn sweep_where(mods_dir: &Path, undo: impl Fn(&Path) -> bool) -> usize {
     removed
 }
 
+fn backup_files(mods_dir: &Path) -> Vec<walkdir::DirEntry> {
+    walkdir::WalkDir::new(mods_dir.join(BACKUPS))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .collect()
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct BackupStats {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+pub(crate) fn backup_stats(mods_dir: &Path) -> BackupStats {
+    let files = backup_files(mods_dir);
+    BackupStats { files: files.len(), bytes: files.iter().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum() }
+}
+
+#[derive(Serialize, Debug, Default)]
+pub struct RestoreReport {
+    /// Mods turned off, by name
+    pub turned_off: Vec<String>,
+    /// Game files put back from backups
+    pub restored: usize,
+    /// What could not be done, one line each
+    pub failed: Vec<String>,
+    /// Files still in the backups folder afterwards, with no mod to put them back for
+    pub left: usize,
+}
+
+/// Turns off every mod with game files placed, which puts every backed up game file back.
+/// For leaving the manager or a broken game. A mod whose pack is busy is skipped and named.
+pub(crate) fn restore_all(mods_dir: &Path, paks_dir: &Path) -> RestoreReport {
+    let before = backup_files(mods_dir).len();
+    let mut report = RestoreReport::default();
+    for (_, record) in all_records(mods_dir) {
+        let key = &record.key;
+        let name = mod_name(mods_dir, key);
+        let _op = match crate::packs::parse_key(key) {
+            Ok(crate::packs::KeyKind::Pack { pack_id, .. }) => {
+                match crate::subscribe::OpGuard::begin(&mods_dir.join(&pack_id), crate::subscribe::OpKind::Local) {
+                    Some(op) => Some(op),
+                    None => {
+                        report.failed.push(format!("{}: its pack is busy, try again when it finishes", name));
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        let here = crate::packs::resolve_key(mods_dir, key).is_ok_and(|d| d.is_dir());
+        let done = if here { crate::vfs::disable_key(mods_dir, paks_dir, key) } else { undeploy(mods_dir, key).map(|_| ()) };
+        match done {
+            Ok(()) => report.turned_off.push(name),
+            Err(e) => report.failed.push(format!("{}: {}", name, e)),
+        }
+    }
+    report.left = backup_files(mods_dir).len();
+    report.restored = before.saturating_sub(report.left);
+    report
+}
+
+#[tauri::command]
+pub fn game_file_backups(app_handle: tauri::AppHandle) -> Result<BackupStats, String> {
+    Ok(backup_stats(&crate::vfs::get_mods_dir(&app_handle)?))
+}
+
+#[tauri::command]
+pub async fn restore_all_game_files(app_handle: tauri::AppHandle) -> Result<RestoreReport, String> {
+    let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
+    let paks_dir = crate::vfs::get_paks_dir(&app_handle)?;
+    tauri::async_runtime::spawn_blocking(move || restore_all(&mods_dir, &paks_dir)).await.map_err(|e| e.to_string())
+}
+
 /// Guessed rules for a mod's loose files, for the user to confirm or change
 #[tauri::command]
 pub fn guess_deploy_rules(app_handle: tauri::AppHandle, key: String) -> Result<Vec<DeployRule>, String> {
@@ -816,6 +891,47 @@ mod tests {
         fs::write(&a, b"from a game update").unwrap();
         assert_eq!(undeploy(&mods, "183").unwrap(), 1);
         assert_eq!(fs::read(&a).unwrap(), b"from a game update");
+    }
+
+    #[test]
+    fn restore_all_turns_off_mods_and_puts_game_files_back() {
+        let (mods, game, paks) = setup("restore-all");
+        movie_mod(&mods);
+        judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        put(&mods, "300/a.pak", b"plain pak mod");
+        let before = game_tree(&game);
+        for key in ["50", "183", "300"] {
+            crate::vfs::enable_key(&mods, &paks, key).unwrap();
+        }
+        assert_eq!(backup_stats(&mods), BackupStats { files: 1, bytes: 9 });
+
+        let report = restore_all(&mods, &paks);
+        let mut off = report.turned_off.clone();
+        off.sort();
+        assert_eq!(off, ["50", "Judge 183"]);
+        assert_eq!((report.restored, report.left, report.failed.len()), (1, 0, 0));
+        assert_eq!(fs::read(game.join("ReadyOrNot/Content/Movies/intro.bk2")).unwrap(), b"game file");
+        assert!(!crate::vfs::flag_enabled(&mods.join("50")) && crate::vfs::flag_enabled(&mods.join("300")));
+        let mut now = game_tree(&game);
+        now.retain(|p| !p.starts_with("ReadyOrNot/Content/Paks/"));
+        assert_eq!(now, before);
+        assert_eq!(backup_stats(&mods), BackupStats { files: 0, bytes: 0 });
+    }
+
+    #[test]
+    fn restore_all_skips_a_busy_pack() {
+        let (mods, game, paks) = setup("restore-busy");
+        judge(&mods, "P/183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        crate::packs::write_manifest(&mods.join("P"), &crate::packs::PackManifest {
+            pack_id: "P".into(), name: "P".into(), mod_ids: vec!["183".into()], ..Default::default() }).unwrap();
+        crate::vfs::enable_key(&mods, &paks, "P/183").unwrap();
+        let busy = crate::subscribe::OpGuard::begin(&mods.join("P"), crate::subscribe::OpKind::Download).unwrap();
+        let report = restore_all(&mods, &paks);
+        assert!(report.turned_off.is_empty());
+        assert!(report.failed[0].contains("busy"), "{:?}", report.failed);
+        assert!(game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/a.ogg").exists());
+        drop(busy);
+        assert_eq!(restore_all(&mods, &paks).turned_off, ["Judge P/183"]);
     }
 
     #[test]

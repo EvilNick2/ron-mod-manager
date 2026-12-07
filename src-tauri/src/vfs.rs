@@ -909,7 +909,7 @@ pub(crate) fn link_missing(mods_dir: &Path, paks_dir: &Path, key: &str) -> Resul
     Ok(())
 }
 
-fn disable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
+pub(crate) fn disable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
     parse_key(key)?;
     let mod_dir = resolve_key(mods_dir, key)?;
     unlink_mod(mods_dir, paks_dir, key)?;
