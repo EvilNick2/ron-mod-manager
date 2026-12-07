@@ -956,30 +956,32 @@ export async function createPack(): Promise<void> {
   if (warnings.length) await showAlert("The modpack was created, but:\n" + warnings.join("\n"));
 }
 
+// A linked pack is forked, one of your own is duplicated. Both make an unlinked, unpublished copy.
 export async function forkPack(pack: PackManifest): Promise<void> {
   if (store.inFlight[pack.pack_id]) return;
+  const [verb, noun, doing] = pack.source ? ["Fork", "fork", "Forking"] : ["Duplicate", "copy", "Duplicating"];
   let size: number;
   try {
     size = await invoke("get_pack_size", { packId: pack.pack_id }) as number;
   } catch (e) {
-    console.error("Failed to fork:", e);
-    await showAlert("Failed to fork: " + e);
+    console.error(`Failed to ${verb.toLowerCase()}:`, e);
+    await showAlert(`Failed to ${verb.toLowerCase()}: ` + e);
     return;
   }
-  const name = await showPrompt("Name for the fork:", `${pack.name} (fork)`, { title: `Fork ${pack.name}` });
+  const name = await showPrompt(`Name for the ${noun}:`, `${pack.name} (${noun})`, { title: `${verb} ${pack.name}` });
   if (name === null || store.inFlight[pack.pack_id]) return;
-  if (!(await showConfirm(`Forking copies ${formatSize(size)} of mods. Continue?`))) return;
+  if (!(await showConfirm(`${doing} copies ${formatSize(size)} of mods. Continue?`))) return;
   if (store.inFlight[pack.pack_id]) return;
   let failed: { error: unknown } | null = null;
   beginOp(pack.pack_id, pack.name);
   try {
     await invoke("fork_pack", { packId: pack.pack_id, name });
   } catch (e) {
-    console.error("Failed to fork:", e);
+    console.error(`Failed to ${verb.toLowerCase()}:`, e);
     failed = { error: e };
   } finally {
     endOp(pack.pack_id);
     await refreshMods().catch((e) => console.error("Failed to refresh mods:", e));
   }
-  if (failed !== null) await showAlert("Failed to fork: " + failed.error);
+  if (failed !== null) await showAlert(`Failed to ${verb.toLowerCase()}: ` + failed.error);
 }

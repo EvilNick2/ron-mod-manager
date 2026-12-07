@@ -345,6 +345,7 @@ async function launchGame() {
                 </button>
                 <div v-if="openMenu === pack.pack_id" class="pack-menu" @click.stop>
                   <button class="pack-menu-item" @click="fromMenu(exportPackZip, pack)">Export to .zip</button>
+                  <button v-if="!pack.source" class="pack-menu-item" @click="fromMenu(forkPack, pack)">Duplicate</button>
                   <template v-if="pack.source">
                     <button class="pack-menu-item" @click="fromMenu(verifyPack, pack)">Verify files</button>
                     <button class="pack-menu-item" @click="fromMenu(forkPack, pack)">Fork</button>

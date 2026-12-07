@@ -3864,6 +3864,18 @@ mod tests {
     }
 
     #[test]
+    fn duplicating_an_own_published_pack_makes_an_unpublished_copy() {
+        let m = own_pack("duplicate-own");
+        let copy = fork_pack_dir(&m, "CS", "Casual Copy").unwrap();
+        assert_eq!(copy.mod_ids, ["3063"]);
+        let saved = read_manifest(&m.join("Casual-Copy")).unwrap();
+        assert!(saved.source.is_none() && saved.published.is_none());
+        assert_eq!(read_json(&m.join("Casual-Copy/3063/metadata.json"))["name"], "Vests");
+        assert_eq!(crate::packs::read_changelog(&m.join("Casual-Copy")).base.map(|b| b.name).as_deref(), Some("Casual Shitters"));
+        assert!(read_manifest(&m.join("CS")).unwrap().published.is_some());
+    }
+
+    #[test]
     fn fork_writes_base_and_keeps_history() {
         use crate::packs::{read_changelog, write_changelog, write_manifest, BaseSnapshot, Changelog, InstalledMod, ModState, PackManifest};
         use crate::server::VersionEntry;
