@@ -642,7 +642,7 @@ pub fn close_blocked(mods_dir: &Path) -> Option<CloseBlocked> {
     let uploading = publishing_packs(mods_dir);
     let downloading = running_packs(mods_dir, OpKind::Download);
     let mut exporting = running_packs(mods_dir, OpKind::Export);
-    exporting.extend(crate::vfs::exporting_presets());
+    exporting.extend(crate::vfs::exporting_presets(mods_dir));
     let dirty: Vec<PackRef> = dirty_packs(mods_dir)
         .into_iter()
         .filter(|d| !uploading.iter().any(|u| u.pack_id == d.pack_id))
@@ -1645,7 +1645,7 @@ mod tests {
     fn close_blocked_while_exporting() {
         let mods = scratch("close-exporting");
         let guard = OpGuard::begin(&mods.join("Export-Pack"), OpKind::Export).unwrap();
-        let preset = crate::vfs::PresetExport::begin("Close Guard Preset").unwrap();
+        let preset = crate::vfs::PresetExport::begin(&mods, "Close Guard Preset").unwrap();
         let blocked = close_blocked(&mods).unwrap();
         let ids: Vec<_> = blocked.exporting.iter().map(|p| p.pack_id.as_str()).collect();
         assert!(ids.contains(&"Export-Pack") && ids.contains(&"preset:Close Guard Preset"), "{:?}", ids);
