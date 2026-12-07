@@ -3,6 +3,7 @@ mod api;
 mod changelog;
 mod config;
 mod hashing;
+mod loose;
 mod manage;
 mod packs;
 mod publish;
@@ -107,6 +108,7 @@ pub fn run() {
             vfs::set_mod_file,
             vfs::fill_unknown_mod_files,
             vfs::set_addon_file,
+            loose::guess_deploy_rules,
             api::list_mod_files,
             vfs::toggle_mod,
             vfs::pick_mod_archive,

@@ -33,6 +33,11 @@ pub struct ModInfo {
     pub pack: Option<PackRef>,
     /// The Nexus file the mod was installed from, when known
     pub installed_file: Option<crate::api::NexusFile>,
+    /// Files that are not paks, which only reach the game through deploy rules
+    #[serde(default)]
+    pub loose_count: usize,
+    #[serde(default)]
+    pub deploy: Vec<crate::loose::DeployRule>,
 }
 
 const STAGING_PREFIXES: [&str; 3] = [".import-", ".fork-", ".deleting-"];
@@ -103,6 +108,8 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
         addons: Vec::new(),
         pack,
         installed_file: None,
+        loose_count: crate::loose::loose_files(dir).len(),
+        deploy: Vec::new(),
     };
 
     if let Ok(content) = fs::read_to_string(&metadata_path) {
@@ -141,6 +148,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
                 info.enabled = enabled;
             }
             info.installed_file = parsed.get("installed_file").and_then(|f| serde_json::from_value(f.clone()).ok());
+            info.deploy = parsed.get("deploy").and_then(|d| serde_json::from_value(d.clone()).ok()).unwrap_or_default();
         }
     }
     
@@ -488,7 +496,7 @@ fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
 }
 
-fn is_deployable(path: &Path) -> bool {
+pub(crate) fn is_deployable(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     matches!(ext.as_str(), "pak" | "ucas" | "utoc")
 }
@@ -2535,6 +2543,20 @@ mod tests {
         let got: Vec<_> = collect_deployables(&m).iter()
             .map(|p| p.strip_prefix(&m).unwrap().to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(got, ["a.UTOC", "a.pak", "a.ucas", "sub/b.pak"]);
+    }
+
+    #[test]
+    fn scan_reads_loose_count_and_deploy_rules() {
+        let m = scratch("loose-scan");
+        put(&m, "183/AUSSIE_OPERATOR/SWATJudge/a.wav", b"x");
+        put(&m, "183/metadata.json", br#"{"name": "Aussie", "deploy": [{"from": "AUSSIE_OPERATOR/SWATJudge", "to": "ReadyOrNot/Content/VO/SWATJudge"}]}"#);
+        put(&m, "200/a.pak", b"x");
+        let mods = scan_dir(&m);
+        let aussie = mods.iter().find(|x| x.id == "183").unwrap();
+        assert_eq!(aussie.loose_count, 1);
+        assert_eq!(aussie.deploy, [crate::loose::DeployRule { from: "AUSSIE_OPERATOR/SWATJudge".into(), to: "ReadyOrNot/Content/VO/SWATJudge".into() }]);
+        let plain = mods.iter().find(|x| x.id == "200").unwrap();
+        assert_eq!((plain.loose_count, plain.deploy.len()), (0, 0));
     }
 
     #[test]
