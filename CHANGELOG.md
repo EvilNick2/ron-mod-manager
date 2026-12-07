@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.8.0](https://github.com/EvilNick2/ron-mod-manager/compare/v0.7.0...v0.8.0) (2026-12-07)
+
+
+### Features
+
+* **export:** mark a pack busy while it exports and allow cancelling ([26403d9](https://github.com/EvilNick2/ron-mod-manager/commit/26403d919679904d252e5ceba0d2ee5f265e2b1d))
+* **export:** report zip progress and fail on unreadable files ([a789316](https://github.com/EvilNick2/ron-mod-manager/commit/a789316af99a575c29ff3cb1839bd71f7b001453))
+* **export:** warn before closing while an export is running (closes [#14](https://github.com/EvilNick2/ron-mod-manager/issues/14)) ([f72a0a4](https://github.com/EvilNick2/ron-mod-manager/commit/f72a0a48e0218bc1e674805666070b5b2654b310))
+* **mods:** ask which file was downloaded when the archive matches none ([6a407f4](https://github.com/EvilNick2/ron-mod-manager/commit/6a407f41b841fd7675af8991006e44beda9b878c))
+* **mods:** back up game files a mod replaces and restore them on disable ([7a231a3](https://github.com/EvilNick2/ron-mod-manager/commit/7a231a3c742fb4d2482b08380f5068f7aab065a0))
+* **mods:** convert wav voice lines to ogg on install and guess the VO_MOD folder ([5add4d3](https://github.com/EvilNick2/ron-mod-manager/commit/5add4d3c2a37f6791a92d25297db9940062c7f13))
+* **mods:** flag mods whose game files need setting up and refuse to enable mods that place nothing ([2983d27](https://github.com/EvilNick2/ron-mod-manager/commit/2983d276fe424b4a8c056997395e304abeb86d4e))
+* **mods:** link loose game files on enable and remove them on disable ([677626d](https://github.com/EvilNick2/ron-mod-manager/commit/677626d85bd56965eadea37e0da1d0d9017ca1b5))
+* **mods:** list a mod's loose game files and guess where they go ([ed61a38](https://github.com/EvilNick2/ron-mod-manager/commit/ed61a38266e1ece55c0a8bf5a9c7caa3172624eb))
+* **mods:** record and set the Nexus file each addon came from ([97b1374](https://github.com/EvilNick2/ron-mod-manager/commit/97b137450237b9b474fbcd18c34bc3486021b5f6))
+* **mods:** record which Nexus file a mod was installed from ([cd82153](https://github.com/EvilNick2/ron-mod-manager/commit/cd8215310e6eae7e823b07b79b7485c7e80d380c))
+* **mods:** set the installed file automatically when only one main file matches ([cf5b705](https://github.com/EvilNick2/ron-mod-manager/commit/cf5b705a45103bf8318bb094c92dd39012103f5d))
+* **mods:** set the installed file by hand for mods installed earlier ([c47da22](https://github.com/EvilNick2/ron-mod-manager/commit/c47da227934797b7351bd16d86119aab2a3bdca0))
+* **mods:** set up where a mod's game files go ([0873263](https://github.com/EvilNick2/ron-mod-manager/commit/0873263c07aebee70c4f8eab3b1f7170c09f85b0))
+* **mods:** show progress while voice lines convert and convert them in parallel ([907a3ed](https://github.com/EvilNick2/ron-mod-manager/commit/907a3ed65474e9cb165318ac53b8e1cac9453360))
+* **mods:** turn off mods a game update changed and browse the game folder for rules ([098dd2e](https://github.com/EvilNick2/ron-mod-manager/commit/098dd2e83f35d36e0068d431ae6469277d5cd457))
+* **packs:** ask before a pack mod places program files in the game (closes [#16](https://github.com/EvilNick2/ron-mod-manager/issues/16)) ([ee99167](https://github.com/EvilNick2/ron-mod-manager/commit/ee99167639fc8d2194454577a5ea1849f7f37f39))
+* **packs:** duplicate your own modpacks ([27e719f](https://github.com/EvilNick2/ron-mod-manager/commit/27e719fb5be272a124084e179f9b4ac930fc48b4))
+* **settings:** restore all game files ([32e739c](https://github.com/EvilNick2/ron-mod-manager/commit/32e739c53498f9ebebeef1edc67cb91336fb979e))
+* **ui:** flag mods whose installed file is unknown ([06839dd](https://github.com/EvilNick2/ron-mod-manager/commit/06839ddb81f34d72c69aa394961f249155c506f0))
+* **ui:** show export progress in the progress modal ([c9a917c](https://github.com/EvilNick2/ron-mod-manager/commit/c9a917c4d0086746e7492281fd88f504ce43ad57))
+* **ui:** show the installed file on mod cards and the details panel ([f95de8d](https://github.com/EvilNick2/ron-mod-manager/commit/f95de8d00e9eb8db47ef4dfecc8813ba33ffd6f5))
+
+
+### Bug Fixes
+
+* **export:** track preset exports per mods folder ([26115ac](https://github.com/EvilNick2/ron-mod-manager/commit/26115ac4d7f9ee1fa8ea50b82aa319522d36c200))
+* **export:** track preset exports per mods folder ([6d113c2](https://github.com/EvilNick2/ron-mod-manager/commit/6d113c289f86eaa32a59cdb4a0333778f5a94368))
+* **packs:** treat a changed file variant as a changed mod (closes [#15](https://github.com/EvilNick2/ron-mod-manager/issues/15)) ([ee9cc48](https://github.com/EvilNick2/ron-mod-manager/commit/ee9cc484cfa6eb5c99fd76128d574e8df1fe1037))
+* **ui:** put the file edit button in the file row and keep spaces before versions ([3455e32](https://github.com/EvilNick2/ron-mod-manager/commit/3455e32ef48a1a47372a0562fb539bc6f8c4c06a))
+
 ## [0.7.0](https://github.com/EvilNick2/ron-mod-manager/compare/v0.6.0...v0.7.0) (2026-10-31)
 
 
