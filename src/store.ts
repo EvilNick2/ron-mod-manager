@@ -73,6 +73,7 @@ export interface CloseBlocked {
   dirty: PackRef[];
   uploading: PackRef[];
   downloading: PackRef[];
+  exporting: PackRef[];
 }
 
 export interface DialogRequest {

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { store } from "../store";
-import { refreshMods, isLinked } from "../packActions";
+import { refreshMods, isLinked, allowProgramFiles } from "../packActions";
+import { addonDisplayName, addonFileLabel, categoryNote, copyLabel, fileChoiceLabel, fileLabel, groupFiles, type NexusFile } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
-import { ref, computed } from "vue";
-import { ExternalLink, Download, PackageSearch, X, Plus, Puzzle, Trash2 } from 'lucide-vue-next';
+import { ref, computed, watch } from "vue";
+import { ExternalLink, Download, PackageSearch, X, Plus, Puzzle, Trash2, Pencil, FolderTree } from 'lucide-vue-next';
+import DeployRulesEditor from "./DeployRulesEditor.vue";
 import PackDetails from './PackDetails.vue';
 
 const isToggling = ref(false);
@@ -21,6 +23,7 @@ async function toggleActiveMod() {
   const newState = !store.selectedMod.enabled;
   
   try {
+    if (newState && !(await allowProgramFiles(store.selectedMod))) return;
     await invoke("toggle_mod", { modId: id, enable: newState });
     await reselect(id);
   } catch (e: any) {
@@ -87,6 +90,76 @@ const alsoIn = computed(() => {
   return store.mods.filter((m: any) => m.nexus_mod_id === sel.nexus_mod_id && m.id !== sel.id);
 });
 
+const editingRules = ref(false);
+
+async function rulesSaved() {
+  editingRules.value = false;
+  const id = store.selectedMod?.id;
+  if (id) await reselect(id);
+}
+
+const fileChoices = ref<NexusFile[] | null>(null);
+const fileBusy = ref(false);
+// The addon the file picker is for, null for the mod's own file
+const pickerAddon = ref<string | null>(null);
+
+// A linked pack's files come from its creator
+const canSetFile = computed(() => {
+  const mod = store.selectedMod;
+  return !!mod && !mod.is_online && mod.nexus_mod_id != null && !(mod.pack && isLinked(mod.pack.pack_id));
+});
+
+watch(() => store.selectedMod?.id, () => { fileChoices.value = null; pickerAddon.value = null; editingRules.value = false; });
+
+const installedFileText = computed(() => {
+  const mod = store.selectedMod;
+  const file = mod?.installed_file;
+  if (!mod || !file) return "";
+  const note = categoryNote(file);
+  return (fileLabel(mod) || file.name) + (note ? ` (${note})` : "");
+});
+
+const choiceGroups = computed(() => groupFiles(fileChoices.value ?? []));
+
+async function openFilePicker(addon: string | null = null) {
+  const mod = store.selectedMod;
+  if (!mod || fileBusy.value) return;
+  errorMsg.value = "";
+  fileChoices.value = null;
+  pickerAddon.value = addon;
+  fileBusy.value = true;
+  try {
+    fileChoices.value = await invoke("list_mod_files", { modId: mod.nexus_mod_id, forAddon: addon !== null }) as NexusFile[];
+  } catch (e: any) {
+    errorMsg.value = "Could not list the mod's files on Nexus: " + e;
+  } finally {
+    fileBusy.value = false;
+  }
+}
+
+async function pickFile(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const fileId = Number(select.value);
+  const mod = store.selectedMod;
+  if (!mod || !select.value) return;
+  errorMsg.value = "";
+  fileBusy.value = true;
+  try {
+    if (pickerAddon.value === null) {
+      await invoke("set_mod_file", { key: mod.id, fileId });
+    } else {
+      await invoke("set_addon_file", { key: mod.id, filename: pickerAddon.value, fileId });
+    }
+    fileChoices.value = null;
+    pickerAddon.value = null;
+    await reselect(mod.id);
+  } catch (e: any) {
+    errorMsg.value = "Could not set the file: " + e;
+  } finally {
+    fileBusy.value = false;
+  }
+}
+
 async function reselect(newKey: string) {
   await refreshMods();
   store.selectedMod = store.mods.find((m: any) => m.id === newKey) ?? null;
@@ -111,7 +184,7 @@ async function addToPack(event: Event) {
   const pack = store.packs.find((p) => p.pack_id === packId);
   const existing = store.mods.find((m: any) =>
     m.pack?.pack_id === packId && sel.nexus_mod_id != null && m.nexus_mod_id === sel.nexus_mod_id);
-  if (existing && !(await showConfirm(`Replaces ${existing.version} in ${pack?.name ?? packId} with ${sel.version}?`))) return;
+  if (existing && !(await showConfirm(`Replaces ${copyLabel(existing)} in ${pack?.name ?? packId} with ${copyLabel(sel)}?`))) return;
   try {
     const newKey: string = await invoke("move_to_pack", { key: sel.id, packId });
     await reselect(newKey);
@@ -193,10 +266,32 @@ const cleanDescription = computed(() => {
         <span class="detail-label">Version</span>
         <span class="detail-value">{{ store.selectedMod.version }}</span>
       </div>
+      <div class="detail-row" v-if="!store.selectedMod.is_online">
+        <span class="detail-label">File</span>
+        <span class="detail-value file-value">
+          <span v-if="fileBusy && pickerAddon === null" class="file-loading">Loading files...</span>
+          <span v-else-if="store.selectedMod.installed_file" :title="store.selectedMod.installed_file.file_name">{{ installedFileText }}</span>
+          <span v-else>Unknown</span>
+          <button
+            v-if="canSetFile && !(fileChoices && pickerAddon === null) && !fileBusy"
+            class="edit-file-btn"
+            :title="store.selectedMod.installed_file ? 'Change file' : 'Set file'"
+            @click="openFilePicker()"
+          >
+            <Pencil :size="13" />
+          </button>
+        </span>
+      </div>
+      <select v-if="fileChoices && pickerAddon === null" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
+        <option value="">Which file is installed?</option>
+        <optgroup v-for="g in choiceGroups" :key="g.label" :label="g.label">
+          <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ fileChoiceLabel(store.selectedMod.name, f) }}</option>
+        </optgroup>
+      </select>
       
       <div class="detail-row" v-if="store.selectedMod.pack">
         <span class="detail-label">Modpack</span>
-        <span class="detail-value">{{ store.selectedMod.pack.name }}<template v-if="store.selectedMod.pack.version"> {{ store.selectedMod.pack.version }}</template></span>
+        <span class="detail-value">{{ [store.selectedMod.pack.name, store.selectedMod.pack.version].filter(Boolean).join(" ") }}</span>
       </div>
       <div class="detail-row" v-if="alsoIn.length">
         <span class="detail-label">Also in</span>
@@ -270,6 +365,28 @@ const cleanDescription = computed(() => {
         Remove from modpack
       </button>
 
+      <div v-if="!store.selectedMod.is_online && store.selectedMod.loose_count" class="game-files-section">
+        <div class="game-files-header">
+          <FolderTree :size="15" color="#facc15" />
+          <span>Game files</span>
+          <span class="game-files-count">{{ store.selectedMod.loose_count }}</span>
+        </div>
+        <DeployRulesEditor v-if="editingRules" :mod-key="store.selectedMod.id" @saved="rulesSaved" @cancel="editingRules = false" />
+        <template v-else>
+          <p v-if="!store.selectedMod.deploy?.length" class="game-files-unset">
+            Not set up. These files go in the game folder, not Paks, and do nothing until you say where.
+          </p>
+          <div v-for="r in store.selectedMod.deploy" :key="r.from" class="game-files-rule" :title="`${r.from} to ${r.to}`">
+            <span class="rule-from">{{ r.from }}</span>
+            <span class="rule-arrow">to</span>
+            <span class="rule-to-path">{{ r.to }}</span>
+          </div>
+          <button v-if="!locked" class="add-addon-btn" @click="editingRules = true">
+            {{ store.selectedMod.deploy?.length ? "Change where they go" : "Set up game files" }}
+          </button>
+        </template>
+      </div>
+
       <div v-if="!store.selectedMod.is_online" class="addons-section">
         <div class="addons-header" @click="isAddonsExpanded = !isAddonsExpanded">
           <Puzzle :size="16" color="#f59e0b" />
@@ -282,7 +399,8 @@ const cleanDescription = computed(() => {
           <div v-if="!store.selectedMod.addons?.length" class="no-addons">
             No addons installed
           </div>
-          <div v-for="addon in store.selectedMod.addons" :key="addon.filename" class="addon-row" @contextmenu.prevent="!locked && toggleAddon(addon.filename, !addon.enabled)">
+          <template v-for="addon in store.selectedMod.addons" :key="addon.filename">
+          <div class="addon-row" :class="{ picking: fileChoices && pickerAddon === addon.filename }" @contextmenu.prevent="!locked && toggleAddon(addon.filename, !addon.enabled)">
             <span v-if="locked" class="addon-toggle addon-locked" :class="{ 'addon-enabled': addon.enabled }">
               <span class="addon-dot"></span>
             </span>
@@ -295,11 +413,31 @@ const cleanDescription = computed(() => {
             >
               <span class="addon-dot"></span>
             </button>
-            <span class="addon-name">{{ addon.filename.replace('.pak', '') }}</span>
+            <span class="addon-text">
+              <span class="addon-name" :title="addon.filename">{{ addonDisplayName(addon.filename) }}</span>
+              <span v-if="fileBusy && pickerAddon === addon.filename" class="addon-file">Loading files...</span>
+              <span v-else-if="addon.file" class="addon-file" :title="addon.file.file_name">{{ addonFileLabel(store.selectedMod.name, addon.file) }}</span>
+              <span v-else-if="store.selectedMod.nexus_mod_id != null" class="addon-file addon-file-unknown">File unknown</span>
+            </span>
+            <button
+              v-if="canSetFile && !fileBusy && !(fileChoices && pickerAddon === addon.filename)"
+              class="edit-file-btn"
+              :title="addon.file ? 'Change file' : 'Set file'"
+              @click="openFilePicker(addon.filename)"
+            >
+              <Pencil :size="13" />
+            </button>
             <button v-if="!locked" class="addon-delete" @click="deleteAddon(addon.filename)" title="Remove addon">
               <Trash2 :size="14" color="#ef4444" />
             </button>
           </div>
+          <select v-if="fileChoices && pickerAddon === addon.filename" class="pack-select file-select" :disabled="fileBusy" @change="pickFile">
+            <option value="">Pick a file</option>
+            <optgroup v-for="g in choiceGroups" :key="g.label" :label="g.label">
+          <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ fileChoiceLabel(store.selectedMod.name, f) }}</option>
+        </optgroup>
+          </select>
+          </template>
           <button v-if="!locked" class="add-addon-btn" @click="pickAddonFile">
             <Plus :size="14" color="#22c55e" /> Add Addon
           </button>
@@ -491,6 +629,43 @@ const cleanDescription = computed(() => {
   text-decoration: underline;
 }
 
+.file-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.file-loading {
+  color: var(--text-muted);
+}
+
+.edit-file-btn {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: none;
+  padding: 0.15rem;
+  border-radius: 4px;
+  color: var(--text-muted);
+  cursor: pointer;
+  line-height: 0;
+  /* Lines up with the cap height of the value text, which sits above its line box centre */
+  transform: translateY(-2px);
+}
+
+.edit-file-btn svg {
+  display: block;
+}
+
+.edit-file-btn:hover {
+  color: var(--accent-primary);
+  background: var(--bg-hover);
+}
+
+.file-select {
+  margin-bottom: 0.75rem;
+}
+
 .pack-select, .pack-btn {
   width: 100%;
   background-color: var(--bg-card);
@@ -626,6 +801,10 @@ const cleanDescription = computed(() => {
   background: rgba(255, 255, 255, 0.03);
 }
 
+.addon-row.picking {
+  background: rgba(255, 255, 255, 0.06);
+}
+
 .addon-toggle {
   background: none;
   border: none;
@@ -652,8 +831,80 @@ const cleanDescription = computed(() => {
   box-shadow: 0 0 8px rgba(34, 197, 94, 0.6);
 }
 
-.addon-name {
+.game-files-section {
+  margin-top: 1.25rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.game-files-header {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.game-files-count {
+  margin-left: auto;
+  font-size: 0.75rem;
+  color: var(--text-main);
+}
+
+.game-files-unset {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #facc15;
+}
+
+.game-files-rule {
+  display: flex;
+  flex-direction: column;
+  font-size: 0.8rem;
+  padding: 0.4rem 0.5rem;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.rule-from,
+.rule-to-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rule-arrow {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+.addon-text {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.addon-file {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.addon-file-unknown {
+  color: #facc15;
+}
+
+.addon-name {
   font-size: 0.85rem;
   color: var(--text-main);
   font-weight: 500;

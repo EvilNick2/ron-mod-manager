@@ -1,16 +1,83 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { refreshMods } from "../packActions";
+import { copyLabel, fileChoiceLabel, fileLabel, groupFiles, type NexusFile } from "../modFiles";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Archive, FileArchive, FolderOpen, Puzzle, Trash2, Plus } from 'lucide-vue-next';
+import DeployRulesEditor from "./DeployRulesEditor.vue";
 
 const nexusInput = ref("");
+// Voice lines being converted to .ogg during an install, which can take a while for big voice packs
+const convertProgress = ref<{ done: number; total: number } | null>(null);
+const convertPercent = computed(() => {
+  const p = convertProgress.value;
+  return p && p.total ? Math.round((p.done / p.total) * 100) : 0;
+});
+let unlistenProgress: UnlistenFn | null = null;
+listen<{ stage: string; done: number; total: number }>("install-progress", (e) => {
+  if (isInstalling.value) convertProgress.value = { done: e.payload.done, total: e.payload.total };
+}).then((fn) => (unlistenProgress = fn));
+onBeforeUnmount(() => unlistenProgress?.());
 const isInstalling = ref(false);
 const errorMsg = ref("");
 const installPackId = ref("");
 const postInstallAddons = ref<string[]>([]);
+// The installed mod's files on Nexus, when its archive matched none of them
+const fileChoices = ref<NexusFile[] | null>(null);
+const fileSetTo = ref("");
+const fileBusy = ref(false);
+const postInstallMod = computed(() => store.mods.find((m: any) => m.id === store.postInstallModId));
+const fileGroups = computed(() => groupFiles(fileChoices.value ?? []));
+// Game files step: shown once for a mod with loose files and no rules, until saved or skipped
+const rulesStepDone = ref(false);
+const needsRules = computed(() => {
+  const mod = postInstallMod.value;
+  return !rulesStepDone.value && !!mod?.loose_count && !mod?.deploy?.length;
+});
+
+async function rulesSaved() {
+  rulesStepDone.value = true;
+  await refreshMods();
+}
+
+async function askForFileIfUnmatched() {
+  const mod = postInstallMod.value;
+  if (!mod || mod.installed_file || mod.nexus_mod_id == null) return;
+  try {
+    const files = await invoke("list_mod_files", { modId: mod.nexus_mod_id }) as NexusFile[];
+    if (store.postInstallModId === mod.id && files.length) fileChoices.value = files;
+  } catch (e) {
+    console.error("Could not list the mod's files:", e);
+  }
+}
+
+async function pickInstalledFile(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const mod = postInstallMod.value;
+  if (!mod || !select.value) return;
+  fileBusy.value = true;
+  errorMsg.value = "";
+  try {
+    await invoke("set_mod_file", { key: mod.id, fileId: Number(select.value) });
+    await refreshMods();
+    fileChoices.value = null;
+    const updated = postInstallMod.value;
+    fileSetTo.value = updated ? fileLabel(updated) || updated.installed_file?.name || "" : "";
+  } catch (e: any) {
+    errorMsg.value = "Could not set the file: " + e;
+  } finally {
+    fileBusy.value = false;
+  }
+}
+
+function resetFilePrompt() {
+  fileChoices.value = null;
+  fileSetTo.value = "";
+  rulesStepDone.value = false;
+}
 const editablePacks = computed(() => store.packs.filter((p) => !p.source));
 
 watch(() => store.awaitingDropForId, (newId) => {
@@ -50,15 +117,16 @@ async function startInstall() {
     const packName = store.packs.find((p) => p.pack_id === packId)?.name ?? packId;
     let question = "";
     if (packCopy) {
-      question = `Replaces ${packCopy.version} in ${packName} with ${archive}?`;
+      question = `Replaces ${copyLabel(packCopy)} in ${packName} with ${archive}?`;
       if (root) question += " The hand installed copy will be replaced too.";
     } else if (root) {
-      question = `Replaces the hand installed copy ${root.version} with ${archive}?`;
+      question = `Replaces the hand installed copy ${copyLabel(root)} with ${archive}?`;
     }
     if (question && !(await showConfirm(question))) return;
   }
 
   isInstalling.value = true;
+  convertProgress.value = null;
   try {
     console.log("[InstallModal] Starting install for modId:", modId, "path:", archivePath);
     await invoke("install_mod_archive", { 
@@ -84,6 +152,8 @@ async function startInstall() {
     
     console.log("[InstallModal] Setting postInstallModId to:", postId);
     store.postInstallModId = postId;
+    resetFilePrompt();
+    askForFileIfUnmatched();
     installPackId.value = "";
     if (moveWarning) await showAlert(moveWarning);
     store.installingModPath = null;
@@ -94,11 +164,13 @@ async function startInstall() {
     errorMsg.value = typeof e === 'string' ? e : JSON.stringify(e);
   } finally {
     isInstalling.value = false;
+    convertProgress.value = null;
   }
 }
 
 function finishInstall() {
   store.postInstallModId = null;
+  resetFilePrompt();
   postInstallAddons.value = [];
   errorMsg.value = "";
 }
@@ -132,6 +204,7 @@ function cancelInstall() {
   store.installingModPath = null;
   store.awaitingDropForId = null;
   store.postInstallModId = null;
+  resetFilePrompt();
   postInstallAddons.value = [];
   nexusInput.value = "";
   installPackId.value = "";
@@ -159,6 +232,31 @@ async function browseForArchive() {
       <p class="install-desc">
         Mod installed successfully! You can now add optional addon files (.pak or .zip).
       </p>
+
+      <div v-if="fileChoices" class="input-group">
+        <label>Which file did you download?</label>
+        <select class="dark-input" :disabled="fileBusy" @change="pickInstalledFile">
+          <option value="">Pick a file</option>
+          <optgroup v-for="g in fileGroups" :key="g.label" :label="g.label">
+            <option v-for="f in g.files" :key="f.file_id" :value="f.file_id" :title="f.file_name">{{ fileChoiceLabel(postInstallMod?.name ?? "", f) }}</option>
+          </optgroup>
+        </select>
+        <span class="file-hint">The archive name did not match a file on Nexus. Skip this to set it later from the mod's details.</span>
+      </div>
+      <p v-else-if="fileSetTo" class="file-hint">File set to {{ fileSetTo }}.</p>
+
+      <p v-if="postInstallMod && !postInstallMod.pak_count && !postInstallMod.loose_count" class="file-hint">
+        This archive had no .pak files and no game files, so turning the mod on does nothing. Check it is the right download.
+      </p>
+
+      <div v-if="needsRules" class="input-group">
+        <label>Game files</label>
+        <p class="file-hint" style="margin: 0 0 0.6rem;">
+          This mod has {{ postInstallMod?.loose_count }} files that go in the game folder rather than Paks. Check where they go.
+          Skip this to set it up later from the mod's details.
+        </p>
+        <DeployRulesEditor :mod-key="postInstallMod.id" @saved="rulesSaved" @cancel="rulesStepDone = true" />
+      </div>
       
       <div class="addons-post-list" v-if="postInstallAddons.length">
         <div v-for="fname in postInstallAddons" :key="fname" class="addon-post-row">
@@ -220,12 +318,17 @@ async function browseForArchive() {
         </select>
       </div>
       
+      <div v-if="isInstalling && convertProgress" class="convert-progress">
+        <p class="convert-line">Converting voice lines to .ogg: {{ convertProgress.done }} / {{ convertProgress.total }}</p>
+        <div class="convert-track"><div class="convert-fill" :style="{ width: convertPercent + '%' }"></div></div>
+      </div>
+
       <div v-if="errorMsg" class="error-msg">{{ errorMsg }}</div>
 
       <div class="modal-actions">
         <button class="secondary-btn" @click="cancelInstall" :disabled="isInstalling">Cancel</button>
         <button class="primary-btn" @click="startInstall" :disabled="isInstalling || !store.installingModPath">
-          {{ isInstalling ? 'Extracting...' : 'Install Mod' }}
+          {{ isInstalling ? (convertProgress ? 'Converting...' : 'Extracting...') : 'Install Mod' }}
         </button>
       </div>
     </div>
@@ -233,6 +336,36 @@ async function browseForArchive() {
 </template>
 
 <style scoped>
+.convert-progress {
+  margin-top: 0.75rem;
+}
+
+.convert-line {
+  margin: 0 0 0.4rem;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.convert-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-card);
+  overflow: hidden;
+}
+
+.convert-fill {
+  height: 100%;
+  background: var(--accent-primary);
+  transition: width 0.2s;
+}
+
+.file-hint {
+  display: block;
+  margin-top: 0.4rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
 .modal-overlay {
   position: fixed;
   top: 0; left: 0; right: 0; bottom: 0;

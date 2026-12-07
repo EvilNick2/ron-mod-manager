@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
-  store, type ModRef, type PackManifest, type PackProgress, type PackRef, type ServerStatus, type ServerUser, type UpdateCheck
+  store, type CloseBlocked, type ModRef, type PackManifest, type PackProgress, type PackRef, type ServerStatus, type ServerUser, type UpdateCheck
 } from "./store";
 import { showAlert, showChoice, showConfirm, showCopy, showPrompt } from "./dialogs";
 
@@ -100,6 +100,12 @@ export async function applyPack(stale: PackManifest): Promise<void> {
   if (!pack) throw new Error(`Modpack ${stale.name} is no longer installed`);
   const name = `pack:${pack.pack_id}`;
   const modIds = pack.mod_ids.map((id) => `${pack.pack_id}/${id}`);
+  for (const key of modIds) {
+    const mod = store.mods.find((m: any) => m.id === key);
+    if (!(await allowProgramFiles({ id: key, name: mod?.name ?? key }))) {
+      throw new Error(`Not applied, the program files of ${mod?.name ?? key} were not allowed`);
+    }
+  }
   await invoke("apply_preset", { name, modIds });
   store.activePresetName = name;
   await refreshMods();
@@ -232,6 +238,17 @@ export function endOp(packId: string): void {
   delete store.opNames[packId];
   delete store.progressHidden[packId];
   delete store.cancelling[packId];
+  if (store.closeBlocked) refreshCloseBlocked();
+}
+
+// An open close warning is a snapshot, so it is checked again when an op ends. Nothing left closes the warning, not the app.
+async function refreshCloseBlocked(): Promise<void> {
+  try {
+    const blocked = await invoke("close_blocked_now") as CloseBlocked | null;
+    if (store.closeBlocked) store.closeBlocked = blocked;
+  } catch (e) {
+    console.error("Failed to recheck what blocks closing:", e);
+  }
 }
 
 // The error a download or upload op rejects with when the player cancels it, matching server::CANCELLED
@@ -241,12 +258,17 @@ export function opName(packId: string): string {
   return store.packs.find((p) => p.pack_id === packId)?.name ?? store.opNames[packId] ?? packId;
 }
 
-const UPLOAD_STAGES = ["uploading", "checking_server"];
-const CANCEL_STAGES = ["downloading", "waiting", "signing_in", ...UPLOAD_STAGES];
+// Matches export_op_key in vfs.rs
+const PRESET_PREFIX = "preset:";
 
-// Only transfers and sign-ins can be cancelled, and transfers only while they are still moving files or waiting to retry
+const UPLOAD_STAGES = ["uploading", "checking_server"];
+const CANCEL_STAGES = ["downloading", "waiting", "signing_in", "exporting", ...UPLOAD_STAGES];
+
+// Only transfers, pack exports and sign-ins can be cancelled, and transfers only while they are still moving files or waiting to retry.
+// A saved preset export holds no pack, so the backend has nothing to cancel.
 export function canCancel(packId: string): boolean {
   const stage = store.packProgress[packId]?.stage ?? "";
+  if (packId.startsWith(PRESET_PREFIX)) return false;
   return !!store.inFlight[packId] && CANCEL_STAGES.includes(stage);
 }
 
@@ -262,14 +284,18 @@ export async function cancelPackOp(packId: string): Promise<void> {
     }
     return;
   }
-  const upload = UPLOAD_STAGES.includes(store.packProgress[packId]?.stage ?? "");
+  const stage = store.packProgress[packId]?.stage ?? "";
+  const upload = UPLOAD_STAGES.includes(stage);
+  const exporting = stage === "exporting";
   const confirmed = await showConfirm(
     upload
       ? `Cancel publishing ${opName(packId)}? The version already on the server stays as it is.`
-      : `Cancel downloading ${opName(packId)}? Nothing will be changed.`,
+      : exporting
+        ? `Cancel exporting ${opName(packId)}? The unfinished zip will be deleted.`
+        : `Cancel downloading ${opName(packId)}? Nothing will be changed.`,
     {
-      confirmLabel: upload ? "Cancel publish" : "Cancel download",
-      cancelLabel: upload ? "Keep publishing" : "Keep downloading",
+      confirmLabel: upload ? "Cancel publish" : exporting ? "Cancel export" : "Cancel download",
+      cancelLabel: upload ? "Keep publishing" : exporting ? "Keep exporting" : "Keep downloading",
       danger: true,
     },
   );
@@ -338,6 +364,8 @@ export function progressLine(p: PackProgress): string {
       return `Extracting ${count}${file}`;
     case "installing":
       return "Installing";
+    case "exporting":
+      return `Exporting ${count}${file}`;
     default:
       return `Working ${count}`;
   }
@@ -514,6 +542,44 @@ export async function importArchive(archivePath: string): Promise<void> {
     }
   }
   if (imported.label) await checkPackUpdates();
+}
+
+async function exportZip(key: string, label: string, presetName: string, fileName: string, version?: string): Promise<void> {
+  try {
+    const savePath: string | null = await invoke("pick_export_path", { fileName });
+    if (!savePath) return;
+    if (store.inFlight[key]) {
+      await showAlert(`${label} is busy, try again when it finishes`);
+      return;
+    }
+    beginOp(key, label);
+    try {
+      await invoke("export_preset", { presetName, version, savePath });
+    } finally {
+      endOp(key);
+    }
+    await showAlert(`Exported ${label} to ${savePath}`);
+  } catch (e: any) {
+    if (e === CANCELLED) return;
+    console.error("Failed to export:", e);
+    await showAlert(`Failed to export ${label}: ${e}`);
+  }
+}
+
+export async function exportPackZip(pack: PackManifest): Promise<void> {
+  if (store.inFlight[pack.pack_id]) {
+    await showAlert(`${pack.name} is busy, try again when it finishes`);
+    return;
+  }
+  const version = await showPrompt("Version for this export:", pack.version ?? "");
+  if (version === null) return;
+  const versionNumber = version.trim();
+  const fileName = versionNumber ? `${pack.name} ${versionNumber}` : pack.name;
+  await exportZip(pack.pack_id, pack.name, `pack:${pack.pack_id}`, fileName, versionNumber || undefined);
+}
+
+export async function exportPresetZip(name: string): Promise<void> {
+  await exportZip(PRESET_PREFIX + name, name, name, name);
 }
 
 let updateCheckSeq = 0;
@@ -896,30 +962,44 @@ export async function createPack(): Promise<void> {
   if (warnings.length) await showAlert("The modpack was created, but:\n" + warnings.join("\n"));
 }
 
+// A linked pack is forked, one of your own is duplicated. Both make an unlinked, unpublished copy.
 export async function forkPack(pack: PackManifest): Promise<void> {
   if (store.inFlight[pack.pack_id]) return;
+  const [verb, noun, doing] = pack.source ? ["Fork", "fork", "Forking"] : ["Duplicate", "copy", "Duplicating"];
   let size: number;
   try {
     size = await invoke("get_pack_size", { packId: pack.pack_id }) as number;
   } catch (e) {
-    console.error("Failed to fork:", e);
-    await showAlert("Failed to fork: " + e);
+    console.error(`Failed to ${verb.toLowerCase()}:`, e);
+    await showAlert(`Failed to ${verb.toLowerCase()}: ` + e);
     return;
   }
-  const name = await showPrompt("Name for the fork:", `${pack.name} (fork)`, { title: `Fork ${pack.name}` });
+  const name = await showPrompt(`Name for the ${noun}:`, `${pack.name} (${noun})`, { title: `${verb} ${pack.name}` });
   if (name === null || store.inFlight[pack.pack_id]) return;
-  if (!(await showConfirm(`Forking copies ${formatSize(size)} of mods. Continue?`))) return;
+  if (!(await showConfirm(`${doing} copies ${formatSize(size)} of mods. Continue?`))) return;
   if (store.inFlight[pack.pack_id]) return;
   let failed: { error: unknown } | null = null;
   beginOp(pack.pack_id, pack.name);
   try {
     await invoke("fork_pack", { packId: pack.pack_id, name });
   } catch (e) {
-    console.error("Failed to fork:", e);
+    console.error(`Failed to ${verb.toLowerCase()}:`, e);
     failed = { error: e };
   } finally {
     endOp(pack.pack_id);
     await refreshMods().catch((e) => console.error("Failed to refresh mods:", e));
   }
-  if (failed !== null) await showAlert("Failed to fork: " + failed.error);
+  if (failed !== null) await showAlert(`Failed to ${verb.toLowerCase()}: ` + failed.error);
+}
+
+// Program files (dlls, anything into Binaries) a pack mod would place need the user's yes first
+export async function allowProgramFiles(mod: { id: string; name: string }): Promise<boolean> {
+  const files: string[] = await invoke("program_files_to_allow", { key: mod.id });
+  if (!files.length) return true;
+  const ok = await showConfirm(
+    `${mod.name} places program files in the game folder. These can run code on your computer, so only allow them if you trust whoever made the pack.\n\n${files.join("\n")}`,
+    { title: "Allow program files?", danger: true, confirmLabel: "Allow and turn on" },
+  );
+  if (ok) await invoke("allow_program_files", { key: mod.id });
+  return ok;
 }

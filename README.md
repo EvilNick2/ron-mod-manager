@@ -39,6 +39,12 @@ You **do not** need Node.js, Rust, or any developer tools to run the application
 > Because this is a custom-built Tauri application, some antivirus software may incorrectly flag the binary.  
 > If this occurs, add an exception.
 
+### 2. Uninstalling ###
+
+Some mods place files in the game folder outside `Paks`, and the manager backs up any game file they replace.
+Before you uninstall the manager or delete its mods folder, open **Settings, Game Settings** and press **Restore all game files**.
+Otherwise the backups go with the mods folder and the game stays modded until you verify its files in Steam.
+
 ## :dart: About ##
 
 A modern, high-performance mod manager for **Ready or Not**. Built with Tauri and Vue, it provides a seamless experience for installing, enabling, and managing your local mods, alongside deep integration with Nexus Mods for online browsing. It uses a virtualized symlink system to enable/disable mods instantly without moving gigabytes of data.

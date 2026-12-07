@@ -5,7 +5,7 @@ import { store, type PackManifest } from "../store";
 import {
   applyPack, loadPacks, loadPresets, refreshMods, publishPack, copyInviteLink, progressLine, packLabel,
   importArchive, addPackFromLink, createPack, updatePack, verifyPack, forkPack, leavePack, updateLine, updateStatusLine,
-  canCancel, cancelPackOp, canPublish, SIGN_IN_PREFIX
+  canCancel, cancelPackOp, canPublish, exportPackZip, exportPresetZip, SIGN_IN_PREFIX
 } from "../packActions";
 import { showAlert, showConfirm, showPrompt } from "../dialogs";
 import { 
@@ -64,18 +64,6 @@ async function applyPreset(name: string) {
   }
 }
 
-async function exportPreset(name: string) {
-  try {
-    await invoke("export_preset", { presetName: name });
-    await showAlert(`Successfully exported preset: ${name}`);
-  } catch (e: any) {
-    if (e !== "Export cancelled") {
-      console.error("Failed to export preset:", e);
-      await showAlert("Failed to export preset: " + e);
-    }
-  }
-}
-
 const orphanProgress = computed(() =>
   Object.values(store.packProgress).filter(
     (p) => !p.pack_id.startsWith(SIGN_IN_PREFIX) && !store.packs.some((pack) => pack.pack_id === p.pack_id)
@@ -101,20 +89,6 @@ async function onApplyPack(pack: PackManifest) {
 
 function showPack(pack: PackManifest) {
   document.getElementById(`section-${pack.pack_id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-async function exportPack(pack: PackManifest) {
-  const version = await showPrompt("Version for this export:", pack.version ?? "");
-  if (version === null) return;
-  try {
-    await invoke("export_preset", { presetName: `pack:${pack.pack_id}`, version: version.trim() || undefined });
-    await showAlert(`Successfully exported modpack: ${pack.name}`);
-  } catch (e: any) {
-    if (e !== "Export cancelled") {
-      console.error("Failed to export pack:", e);
-      await showAlert("Failed to export pack: " + e);
-    }
-  }
 }
 
 async function removePack(pack: PackManifest) {
@@ -370,7 +344,8 @@ async function launchGame() {
                   <MoreHorizontal :size="13" color="#a1a1aa" />
                 </button>
                 <div v-if="openMenu === pack.pack_id" class="pack-menu" @click.stop>
-                  <button class="pack-menu-item" @click="fromMenu(exportPack, pack)">Export to .zip</button>
+                  <button class="pack-menu-item" @click="fromMenu(exportPackZip, pack)">Export to .zip</button>
+                  <button v-if="!pack.source" class="pack-menu-item" @click="fromMenu(forkPack, pack)">Duplicate</button>
                   <template v-if="pack.source">
                     <button class="pack-menu-item" @click="fromMenu(verifyPack, pack)">Verify files</button>
                     <button class="pack-menu-item" @click="fromMenu(forkPack, pack)">Fork</button>
@@ -437,7 +412,7 @@ async function launchGame() {
             {{ name }}
             <span class="preset-count">{{ ids.length }}</span>
           </button>
-          <button class="preset-action-btn" @click="exportPreset(name as string)" title="Export Preset to .zip">
+          <button class="preset-action-btn" @click="exportPresetZip(name as string)" title="Export Preset to .zip">
             <Upload :size="14" color="#f59e0b" />
           </button>
           <button class="preset-delete-btn preset-action-btn" @click="removePreset(name as string)" title="Delete Preset">

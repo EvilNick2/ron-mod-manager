@@ -215,6 +215,7 @@ pub fn inspect_invite(conn: &Conn, code: &str, mods_dir: &Path, switch_from: Opt
 pub(crate) enum OpKind {
     Download,
     Publish,
+    Export,
     Local,
 }
 
@@ -223,7 +224,7 @@ struct RunningOp {
     flag: Arc<AtomicBool>,
 }
 
-// Every op that writes to a pack, keyed by pack folder. The cancel flag is read by downloads and publishes.
+// Every op that writes to a pack, keyed by pack folder. The cancel flag is read by downloads, publishes and exports.
 static RUNNING: Mutex<BTreeMap<PathBuf, RunningOp>> = Mutex::new(BTreeMap::new());
 
 fn running() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, RunningOp>> {
@@ -263,10 +264,10 @@ impl Drop for OpGuard {
     }
 }
 
-/// Asks the download or publish running for a pack to stop. False when none is running.
+/// Asks the download, publish or export running for a pack to stop. False when none is running.
 pub(crate) fn request_cancel(pack_dir: &Path) -> bool {
     match running().get(pack_dir) {
-        Some(op) if matches!(op.kind, OpKind::Download | OpKind::Publish) => {
+        Some(op) if matches!(op.kind, OpKind::Download | OpKind::Publish | OpKind::Export) => {
             op.flag.store(true, Ordering::Relaxed);
             true
         }
@@ -2235,6 +2236,33 @@ mod tests {
         assert_eq!(hashing::addon_states(&pack_dir.join("3311")), BTreeMap::from([(W_PAK.to_string(), true)]));
         assert!(verify_pack(&pack_dir).unwrap().is_empty());
         assert!(no_staging(&mods));
+    }
+
+    #[test]
+    fn update_fetches_only_the_metadata_when_a_mods_file_was_set() {
+        let w = World::new();
+        let manifest = remote_fixture(&w, &base_mods());
+        let (mods, paks) = (scratch("sub-file-set"), scratch("sub-file-set-paks"));
+        add(&w, &mods, &paks).unwrap();
+        let pack_dir = mods.join(PACK);
+
+        let mut next = manifest.clone();
+        next.version = "1.1".into();
+        let vests = &mut next.mods[0];
+        let meta = r#"{"name":"Better Vests","installed_file":{"file_id":7,"name":"ATAK","version":"8","category":"MAIN","file_name":"atak.zip","uploaded_timestamp":1}}"#;
+        let entry = vests.files.iter_mut().find(|f| f.path == "metadata.json").unwrap();
+        (entry.sha256, entry.size) = (w.owner.store_blob(meta.as_bytes()), meta.len() as u64);
+        let recorded = hashing::recorded_files(serde_json::from_str(meta).ok().as_ref());
+        vests.hash = hashing::mod_hash_with_files(vests.files.iter().map(|f| (f.path.as_str(), f.sha256.as_str())), &vests.addons, &recorded);
+        assert_ne!(vests.hash, manifest.mods[0].hash);
+        set_remote(&w, &next);
+
+        let before = w.downloads();
+        let summary = update(&w, &mods, &paks, false, &[]).unwrap();
+        assert_eq!((w.downloads() - before, summary.changed), (1, 1));
+        let got: Value = serde_json::from_str(&fs::read_to_string(pack_dir.join("3063/metadata.json")).unwrap()).unwrap();
+        assert_eq!(got["installed_file"]["file_id"], 7);
+        assert_eq!(fs::read(pack_dir.join("3063").join(A_PAK)).unwrap(), b"vests-v1");
     }
 
     // Pack-A is a local pack, active and linked. The linked pack has 3063 on and 3311 off.

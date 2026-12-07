@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { store } from "../store";
-import { refreshMods, loadServers, signInServer, signOutServer, hostOf, checkPackUpdates, acceptInvite } from "../packActions";
-import { showAlert } from "../dialogs";
+import { refreshMods, loadServers, signInServer, signOutServer, hostOf, checkPackUpdates, acceptInvite, formatSize } from "../packActions";
+import { showAlert, showConfirm } from "../dialogs";
 import { onMounted, ref } from "vue";
 import { X, Globe, Crosshair, Info } from 'lucide-vue-next';
 
@@ -11,14 +11,52 @@ const pendingGamePath = ref("");
 const pendingLaunchOptions = ref("");
 const serverBusy = ref<Record<string, "in" | "out">>({});
 const reportPackUse = ref(true);
+const packUseBlocked = ref(false);
+const backups = ref<{ files: number; bytes: number } | null>(null);
+const restoring = ref(false);
+
+async function loadBackups() {
+  try {
+    backups.value = await invoke("game_file_backups");
+  } catch (e) {
+    console.error("Failed to read game file backups:", e);
+  }
+}
+
+async function restoreAllGameFiles() {
+  const ok = await showConfirm(
+    "Turns off every mod that placed files in the game folder and puts back every game file they replaced. Continue?",
+    { danger: true, confirmLabel: "Restore all" },
+  );
+  if (!ok) return;
+  restoring.value = true;
+  try {
+    const r: { turned_off: string[]; restored: number; failed: string[]; left: number } = await invoke("restore_all_game_files");
+    const lines = [
+      r.turned_off.length ? `Turned off: ${r.turned_off.join(", ")}.` : "No mod had game files placed.",
+      `Game files put back: ${r.restored}.`,
+      ...r.failed.map((f) => `Could not: ${f}`),
+      ...(r.left ? [`${r.left} files are still in the backups folder with no mod to put them back for.`] : []),
+    ];
+    await showAlert(lines.join("\n"));
+    await refreshMods();
+  } catch (e) {
+    await showAlert("Restore failed: " + e);
+  } finally {
+    restoring.value = false;
+    await loadBackups();
+  }
+}
 
 onMounted(async () => {
   loadServers();
+  loadBackups();
   try {
     store.defaultModStoragePath = await invoke("get_default_storage_path");
     
     const config: any = await invoke("load_config");
     reportPackUse.value = config.report_pack_use !== false;
+    packUseBlocked.value = await invoke("pack_use_blocked");
     if (config.mod_storage_path) {
       store.modStoragePathStore = config.mod_storage_path;
     }
@@ -214,9 +252,10 @@ async function toggleReportPackUse(state: boolean) {
           <div class="settings-section">
             <h3>Pack Use <Info :size="14" color="#3b82f6" class="info-icon" /></h3>
             <p class="settings-desc" style="margin-bottom: 1rem;">Tells your pack server when a pack was last downloaded or played. It stores the time for the pack, not who sent it.</p>
+            <p v-if="packUseBlocked" class="settings-desc" style="margin-bottom: 1rem;">Dev builds never report pack use.</p>
             <div class="settings-tabs" style="margin-bottom: 0;">
-              <button class="tab-btn" :class="{ active: reportPackUse }" @click="toggleReportPackUse(true)">Report pack use</button>
-              <button class="tab-btn" :class="{ active: !reportPackUse }" @click="toggleReportPackUse(false)">Don't report</button>
+              <button class="tab-btn" :class="{ active: reportPackUse && !packUseBlocked }" :disabled="packUseBlocked" @click="toggleReportPackUse(true)">Report pack use</button>
+              <button class="tab-btn" :class="{ active: !reportPackUse || packUseBlocked }" :disabled="packUseBlocked" @click="toggleReportPackUse(false)">Don't report</button>
             </div>
           </div>
         </template>
@@ -240,6 +279,22 @@ async function toggleReportPackUse(state: boolean) {
               <label>Steam Launch Options <Info :size="14" class="info-icon" /></label>
               <p class="field-desc">Arguments like `-dx12`, `-vulkan`, or `-windowed`.</p>
               <input type="text" v-model="pendingLaunchOptions" placeholder="-dx12 -vulkan etc..." class="path-input" />
+            </div>
+
+            <div class="field-group">
+              <label>Game Files <Info :size="14" class="info-icon" /></label>
+              <p class="field-desc">
+                Some mods place files in the game folder and back up any game file they replace.
+                Restore all turns those mods off and puts every original back. Do this before removing the manager or its mods folder.
+              </p>
+              <div class="path-picker-row">
+                <span class="field-desc" style="margin: 0;">
+                  {{ backups ? (backups.files ? `${backups.files} game files backed up, ${formatSize(backups.bytes)}` : "No game files backed up") : "" }}
+                </span>
+                <button class="secondary-action-btn" @click="restoreAllGameFiles" :disabled="restoring">
+                  {{ restoring ? "Restoring..." : "Restore all game files" }}
+                </button>
+              </div>
             </div>
 
             <div class="settings-footer">

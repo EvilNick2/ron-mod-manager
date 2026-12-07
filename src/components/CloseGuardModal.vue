@@ -2,18 +2,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { computed, ref } from "vue";
 import { store, type PackRef } from "../store";
-import { loadPacks, publishPack, progressLine, progressPercent } from "../packActions";
+import { loadPacks, opName, publishPack, progressLine, progressPercent } from "../packActions";
 import { showAlert } from "../dialogs";
 
 const busy = ref(false);
 
 const uploading = computed(() => store.closeBlocked?.uploading ?? []);
 const downloading = computed(() => store.closeBlocked?.downloading ?? []);
-const transferring = computed(() => uploading.value.length > 0 || downloading.value.length > 0);
+const exporting = computed(() => store.closeBlocked?.exporting ?? []);
+const transferring = computed(() => uploading.value.length > 0 || downloading.value.length > 0 || exporting.value.length > 0);
 
 const progress = computed(() => Object.values(store.packProgress).map((p) => ({
   key: p.pack_id,
-  name: store.packs.find((pack) => pack.pack_id === p.pack_id)?.name ?? p.pack_id,
+  name: opName(p.pack_id),
   line: progressLine(p),
   percent: progressPercent(p),
 })));
@@ -34,7 +35,9 @@ const message = computed(() => {
     const parts = [];
     if (uploading.value.length > 0) parts.push(stillDoing(uploading.value, "uploading"));
     if (downloading.value.length > 0) parts.push(stillDoing(downloading.value, "downloading"));
-    return `${parts.join(" and ")}. Close anyway, or cancel?`;
+    if (exporting.value.length > 0) parts.push(stillDoing(exporting.value, "exporting"));
+    const unfinished = exporting.value.length > 0 ? " Closing now leaves an unfinished zip behind." : "";
+    return `${parts.join(" and ")}.${unfinished} Close anyway, or cancel?`;
   }
   const dirty = store.closeBlocked?.dirty ?? [];
   const verb = dirty.length > 1 ? "have" : "has";
@@ -42,9 +45,11 @@ const message = computed(() => {
 });
 
 const title = computed(() => {
-  if (uploading.value.length > 0 && downloading.value.length > 0) return "Transfers In Progress";
+  const kinds = [uploading, downloading, exporting].filter((list) => list.value.length > 0).length;
+  if (kinds > 1) return "Transfers In Progress";
   if (uploading.value.length > 0) return "Upload In Progress";
   if (downloading.value.length > 0) return "Download In Progress";
+  if (exporting.value.length > 0) return "Export In Progress";
   return "Changes Not Uploaded";
 });
 
@@ -61,7 +66,7 @@ async function uploadNow() {
   busy.value = true;
   try {
     const dirty = await invoke("list_dirty_packs") as PackRef[];
-    if (dirty.length > 0) store.closeBlocked = { dirty, uploading: [], downloading: [] };
+    if (dirty.length > 0) store.closeBlocked = { dirty, uploading: [], downloading: [], exporting: [] };
     await loadPacks();
     for (const entry of dirty) {
       const pack = store.packs.find((p) => p.pack_id === entry.pack_id);
@@ -96,7 +101,7 @@ function cancel() {
       </div>
       <div class="modal-actions">
         <button class="secondary-btn" @click="cancel" :disabled="busy">Cancel</button>
-        <button class="secondary-btn" @click="forceClose" :disabled="busy">Close anyway</button>
+        <button class="danger-btn" @click="forceClose" :disabled="busy">Close anyway</button>
         <button v-if="!transferring" class="primary-btn" @click="uploadNow" :disabled="busy">
           {{ busy ? "Uploading..." : "Upload now" }}
         </button>
@@ -178,7 +183,7 @@ function cancel() {
   margin-top: 1rem;
 }
 
-.secondary-btn, .primary-btn {
+.secondary-btn, .primary-btn, .danger-btn {
   padding: 0.75rem 1.75rem;
   border-radius: 8px;
   font-weight: 700;
@@ -209,7 +214,17 @@ function cancel() {
   transform: translateY(-2px);
 }
 
-.primary-btn:disabled, .secondary-btn:disabled {
+.danger-btn {
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #ef4444;
+}
+
+.danger-btn:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.22);
+}
+
+.primary-btn:disabled, .secondary-btn:disabled, .danger-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }

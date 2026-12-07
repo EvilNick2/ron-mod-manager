@@ -135,6 +135,11 @@ pub fn enabled(config: &AppConfig) -> bool {
     config.report_pack_use != Some(false)
 }
 
+/// Dev builds never report, whatever the setting says
+fn reporting(config: &AppConfig) -> bool {
+    !cfg!(debug_assertions) && enabled(config)
+}
+
 pub fn active_pack_id(config: &AppConfig) -> Option<String> {
     let id = config.active_preset.as_deref()?.strip_prefix("pack:")?;
     (!id.is_empty()).then(|| id.to_string())
@@ -210,7 +215,7 @@ fn now_seconds() -> u64 {
 
 /// After a whole pack came down. Never holds up or fails the caller.
 pub fn report_download(app: &AppHandle, base: &str, pack_id: &str) {
-    let on = config::load_config(app.clone()).is_ok_and(|c| enabled(&c));
+    let on = config::load_config(app.clone()).is_ok_and(|c| reporting(&c));
     let (base, pack_id) = (base.to_string(), pack_id.to_string());
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(conn) = connect_live(&base) {
@@ -224,7 +229,7 @@ pub fn report_launch(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Ok(mut config) = config::load_config(app.clone()) else { return };
-        if !enabled(&config) {
+        if !reporting(&config) {
             return;
         }
         let play = launch_play(&steam_roots(), app_id(&config), now_seconds());
@@ -232,6 +237,12 @@ pub fn report_launch(app: &AppHandle) {
             eprintln!("[USAGE] Could not save the last reported play: {}", e);
         }
     });
+}
+
+/// True in dev builds, which never report whatever the setting says
+#[tauri::command]
+pub fn pack_use_blocked() -> bool {
+    cfg!(debug_assertions)
 }
 
 #[tauri::command]
@@ -245,7 +256,7 @@ pub fn set_report_pack_use(app_handle: AppHandle, on: bool) -> Result<(), String
 pub async fn report_pack_use_on_open(app_handle: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut config = config::load_config(app_handle.clone())?;
-        if !enabled(&config) {
+        if !reporting(&config) {
             return Ok(());
         }
         let play = newest_play(&steam_roots(), app_id(&config));

@@ -97,7 +97,7 @@ pub fn hash_local_pack(pack_dir: &Path, pack_id: &str, progress: &mut dyn FnMut(
         let name = meta.as_ref().and_then(|m| m.get("name")).and_then(|n| n.as_str()).unwrap_or(id).to_string();
         check_portable(&name, &files)?;
         let addons = hashing::addon_states(&dir);
-        let hash = hashing::mod_hash(files.iter().map(|f| (f.path.as_str(), f.sha256.as_str())), &addons);
+        let hash = hashing::dir_mod_hash(&dir, &files);
         let version = crate::vfs::meta_version(meta.as_ref());
         // As the mod scan reads it
         let nexus_mod_id = meta
@@ -634,20 +634,23 @@ pub struct CloseBlocked {
     pub dirty: Vec<PackRef>,
     pub uploading: Vec<PackRef>,
     pub downloading: Vec<PackRef>,
+    pub exporting: Vec<PackRef>,
 }
 
 /// None when nothing stops the app from closing
 pub fn close_blocked(mods_dir: &Path) -> Option<CloseBlocked> {
     let uploading = publishing_packs(mods_dir);
     let downloading = running_packs(mods_dir, OpKind::Download);
+    let mut exporting = running_packs(mods_dir, OpKind::Export);
+    exporting.extend(crate::vfs::exporting_presets(mods_dir));
     let dirty: Vec<PackRef> = dirty_packs(mods_dir)
         .into_iter()
         .filter(|d| !uploading.iter().any(|u| u.pack_id == d.pack_id))
         .collect();
-    if dirty.is_empty() && uploading.is_empty() && downloading.is_empty() {
+    if dirty.is_empty() && uploading.is_empty() && downloading.is_empty() && exporting.is_empty() {
         None
     } else {
-        Some(CloseBlocked { dirty, uploading, downloading })
+        Some(CloseBlocked { dirty, uploading, downloading, exporting })
     }
 }
 
@@ -655,6 +658,12 @@ pub fn close_blocked(mods_dir: &Path) -> Option<CloseBlocked> {
 pub fn list_dirty_packs(app_handle: tauri::AppHandle) -> Result<Vec<PackRef>, String> {
     let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
     Ok(dirty_packs(&mods_dir))
+}
+
+/// What still stops the app from closing, for a close warning that is already open
+#[tauri::command]
+pub fn close_blocked_now(app_handle: tauri::AppHandle) -> Result<Option<CloseBlocked>, String> {
+    Ok(close_blocked(&crate::vfs::get_mods_dir(&app_handle)?))
 }
 
 #[tauri::command]
@@ -846,6 +855,17 @@ mod tests {
                 assert_eq!(f.size, bytes.len() as u64, "{}/{}", m.id, f.path);
             }
         }
+    }
+
+    #[test]
+    fn game_files_and_their_rules_are_part_of_a_mod() {
+        let pack_dir = pack_fixture("loose-hash", &base_mods());
+        let before = local(&pack_dir)[0].hash.clone();
+        fs::create_dir_all(pack_dir.join("3063/VO/SWATJudge")).unwrap();
+        fs::write(pack_dir.join("3063/VO/SWATJudge/a.ogg"), "voice").unwrap();
+        let mods = local(&pack_dir);
+        assert!(mods[0].files.iter().any(|f| f.path == "VO/SWATJudge/a.ogg" && f.sha256 == sha("voice")));
+        assert_ne!(mods[0].hash, before);
     }
 
     #[test]
@@ -1081,6 +1101,23 @@ mod tests {
         fs::write(pack_dir.join("3063").join(A_PAK), "vests-v2").unwrap();
         assert_eq!(publish(&w, &pack_dir, "1.0.0").unwrap_err(), "Version 1.0.0 is already published. Enter a new version.");
         assert_eq!((w.owner.puts(), w.owner.begins()), (puts, begins));
+    }
+
+    #[test]
+    fn setting_a_mods_file_is_a_change_to_publish() {
+        let pack_dir = pack_fixture("file-set", &base_mods());
+        let w = World::new();
+        publish(&w, &pack_dir, "1.0.0").unwrap();
+        let before = w.remote().mods.iter().find(|m| m.id == "3063").unwrap().hash.clone();
+        let meta = r#"{"name":"Better Vests","version":"1.2","installed_file":{"file_id":7,"name":"ATAK","version":"8","category":"MAIN","file_name":"atak.zip","uploaded_timestamp":1}}"#;
+        fs::write(pack_dir.join("3063/metadata.json"), meta).unwrap();
+
+        assert_eq!(publish(&w, &pack_dir, "1.0.0").unwrap_err(), "Version 1.0.0 is already published. Enter a new version.");
+        assert!(matches!(publish(&w, &pack_dir, "1.0.1").unwrap(), PublishOutcome::Published { .. }));
+        let vests = w.remote().mods.into_iter().find(|m| m.id == "3063").unwrap();
+        assert_ne!(vests.hash, before);
+        let sent = vests.files.iter().find(|f| f.path == "metadata.json").unwrap();
+        assert_eq!(sent.sha256, hashing::sha256_bytes(meta.as_bytes()));
     }
 
     #[test]
@@ -1629,6 +1666,19 @@ mod tests {
         assert_eq!(blocked.downloading[0].pack_id, "Fresh-Pack");
         assert!(blocked.dirty.is_empty() && blocked.uploading.is_empty());
         drop(guard);
+        assert!(close_blocked(&mods).is_none());
+    }
+
+    #[test]
+    fn close_blocked_while_exporting() {
+        let mods = scratch("close-exporting");
+        let guard = OpGuard::begin(&mods.join("Export-Pack"), OpKind::Export).unwrap();
+        let preset = crate::vfs::PresetExport::begin(&mods, "Close Guard Preset").unwrap();
+        let blocked = close_blocked(&mods).unwrap();
+        let ids: Vec<_> = blocked.exporting.iter().map(|p| p.pack_id.as_str()).collect();
+        assert!(ids.contains(&"Export-Pack") && ids.contains(&"preset:Close Guard Preset"), "{:?}", ids);
+        assert!(blocked.dirty.is_empty() && blocked.uploading.is_empty() && blocked.downloading.is_empty());
+        drop((guard, preset));
         assert!(close_blocked(&mods).is_none());
     }
 

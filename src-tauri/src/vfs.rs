@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Serialize, Deserialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use crate::server::Progress;
 use serde_json::Value;
 use crate::packs::{ensure_editable, ensure_pack_editable, mark_dirty, mark_pack_dirty, link_prefix, read_manifest, write_manifest, PackManifest, resolve_for_delete, resolve_key, parse_key, KeyKind, PackRef};
@@ -12,6 +12,9 @@ use crate::subscribe::{OpGuard, OpKind};
 pub struct AddonInfo {
     pub filename: String,
     pub enabled: bool,
+    /// The Nexus file the addon came from, when known
+    #[serde(default)]
+    pub file: Option<crate::api::NexusFile>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -28,6 +31,19 @@ pub struct ModInfo {
     pub enabled: bool,
     pub addons: Vec<AddonInfo>,
     pub pack: Option<PackRef>,
+    /// The Nexus file the mod was installed from, when known
+    pub installed_file: Option<crate::api::NexusFile>,
+    /// Files that are not paks, which only reach the game through deploy rules
+    #[serde(default)]
+    pub loose_count: usize,
+    #[serde(default)]
+    pub deploy: Vec<crate::loose::DeployRule>,
+    /// Paks, with their ucas and utoc, that go into Paks
+    #[serde(default)]
+    pub pak_count: usize,
+    /// Turned off at startup because a game update or file check changed its game files
+    #[serde(default)]
+    pub turned_off_by_game: bool,
 }
 
 const STAGING_PREFIXES: [&str; 3] = [".import-", ".fork-", ".deleting-"];
@@ -68,10 +84,7 @@ pub fn get_mods_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
     let mut base_dir = if let Some(path_str) = config.mod_storage_path {
         PathBuf::from(path_str)
     } else {
-        let mut d = app_handle.path().config_dir().map_err(|e| e.to_string())?;
-        d.push("ron-mod-manager");
-        d.push("mods");
-        d
+        crate::config::app_dir(app_handle)?.join("mods")
     };
     
     base_dir.push("ReadyOrNot");
@@ -91,7 +104,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
         id: key.clone(),
         name: folder.clone(),
         description: "No metadata found.".to_string(),
-        version: "1.0.0".to_string(),
+        version: String::new(),
         latest_version: None,
         update_available: false,
         nexus_mod_id: folder.parse::<u32>().ok(),
@@ -100,6 +113,11 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
         enabled: false,
         addons: Vec::new(),
         pack,
+        installed_file: None,
+        loose_count: crate::loose::loose_files(dir).len(),
+        deploy: Vec::new(),
+        pak_count: collect_deployables(dir).len(),
+        turned_off_by_game: false,
     };
 
     if let Ok(content) = fs::read_to_string(&metadata_path) {
@@ -137,6 +155,8 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
             if let Some(enabled) = parsed.get("enabled").and_then(|e| e.as_bool()) {
                 info.enabled = enabled;
             }
+            info.installed_file = parsed.get("installed_file").and_then(|f| serde_json::from_value(f.clone()).ok());
+            info.deploy = parsed.get("deploy").and_then(|d| serde_json::from_value(d.clone()).ok()).unwrap_or_default();
         }
     }
     
@@ -149,16 +169,12 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
                     let ext = ap.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                     if ext == "pak" {
                         let filename = ap.file_name().unwrap().to_string_lossy().to_string();
-                        let addon_enabled = if let Ok(content) = fs::read_to_string(&metadata_path) {
-                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-                                parsed.get("addons")
-                                    .and_then(|a| a.get(&filename))
-                                    .and_then(|a| a.get("enabled"))
-                                    .and_then(|e| e.as_bool())
-                                    .unwrap_or(false)
-                            } else { false }
-                        } else { false };
-                        info.addons.push(AddonInfo { filename, enabled: addon_enabled });
+                        let entry = fs::read_to_string(&metadata_path).ok()
+                            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+                            .and_then(|parsed| parsed.get("addons")?.get(&filename).cloned());
+                        let enabled = entry.as_ref().and_then(|a| a.get("enabled")).and_then(|e| e.as_bool()).unwrap_or(false);
+                        let file = entry.as_ref().and_then(|a| a.get("file")).and_then(|f| serde_json::from_value(f.clone()).ok());
+                        info.addons.push(AddonInfo { filename, enabled, file });
                     }
                 }
             }
@@ -168,7 +184,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
     info
 }
 
-fn scan_dir(mods_dir: &Path) -> Vec<ModInfo> {
+pub(crate) fn scan_dir(mods_dir: &Path) -> Vec<ModInfo> {
     let mut mods = Vec::new();
     let Ok(entries) = fs::read_dir(mods_dir) else {
         return mods;
@@ -198,6 +214,10 @@ fn scan_dir(mods_dir: &Path) -> Vec<ModInfo> {
         }
     }
 
+    let turned_off = crate::loose::turned_off_by_game(mods_dir);
+    for m in mods.iter_mut() {
+        m.turned_off_by_game = !m.enabled && turned_off.contains(&m.id);
+    }
     mods
 }
 
@@ -216,7 +236,7 @@ fn merge_update_check(existing: &Value, fresh: Value, mod_id: u32) -> Value {
         .or_else(|| latest.clone());
     let mut merged = fresh;
     if let Some(obj) = merged.as_object_mut() {
-        for key in ["enabled", "addons"] {
+        for key in ["enabled", "addons", "installed_file"] {
             if let Some(value) = existing.get(key) {
                 obj.insert(key.to_string(), value.clone());
             }
@@ -375,7 +395,23 @@ fn extract_mod_archive(path: &Path, dest: &Path) -> Result<(), String> {
 }
 
 // Extracts into staging and swaps the result in, so a bad archive leaves the installed copy as it was
-fn replace_from_archive(mods_dir: &Path, paks_dir: Option<&Path>, mod_id: &str, target_dir: &Path, archive: &Path, was_enabled: bool) -> Result<(), String> {
+/// Install progress for the install dialog, sent while voice lines convert
+#[derive(Serialize, Clone)]
+struct InstallProgress {
+    stage: &'static str,
+    done: usize,
+    total: usize,
+}
+
+fn replace_from_archive(
+    mods_dir: &Path,
+    paks_dir: Option<&Path>,
+    mod_id: &str,
+    target_dir: &Path,
+    archive: &Path,
+    was_enabled: bool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(), String> {
     let staging = mods_dir.join(format!(".import-{}", uuid::Uuid::new_v4()));
     let staged = staging.join("new");
     let extracted = fs::create_dir_all(&staged)
@@ -384,8 +420,12 @@ fn replace_from_archive(mods_dir: &Path, paks_dir: Option<&Path>, mod_id: &str, 
     if let Err(e) = extracted {
         return Err(abandon_staging(&staging, e));
     }
+    // A .wav that will not convert stays, the rest of the mod still installs
+    for failed in crate::loose::convert_wavs(&staged, progress) {
+        eprintln!("[VFS] {} keeps {} as .wav, the game will not play it", mod_id, failed);
+    }
     if let Some(paks_dir) = paks_dir {
-        if let Err(e) = unlink_mod(paks_dir, mod_id) {
+        if let Err(e) = unlink_mod(mods_dir, paks_dir, mod_id) {
             return Err(abandon_staging(&staging, e));
         }
     }
@@ -424,7 +464,7 @@ fn replace_from_archive(mods_dir: &Path, paks_dir: Option<&Path>, mod_id: &str, 
 }
 
 #[tauri::command]
-pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: String, mod_id: String) -> Result<(), String> {
+pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: String, mod_id: String, file_id: Option<u64>) -> Result<(), String> {
     let mods_dir = get_mods_dir(&app_handle)?;
     if !matches!(parse_key(&mod_id)?, KeyKind::Loose(_)) {
         return Err(format!("Archives can only be installed to a loose mod, not {}", mod_id));
@@ -438,7 +478,15 @@ pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: Str
         .and_then(|v| v.get("enabled").and_then(Value::as_bool))
         .unwrap_or(false);
     let (m, p, k, t, a) = (mods_dir.clone(), paks_dir.clone(), mod_id.clone(), target_dir.clone(), PathBuf::from(&archive_path));
-    tauri::async_runtime::spawn_blocking(move || replace_from_archive(&m, p.as_deref(), &k, &t, &a, was_enabled))
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut throttle = crate::publish::Throttle::new();
+        replace_from_archive(&m, p.as_deref(), &k, &t, &a, was_enabled, &mut |done, total| {
+            if done == total || throttle.ready() {
+                let _ = handle.emit("install-progress", InstallProgress { stage: "converting", done, total });
+            }
+        })
+    })
         .await
         .map_err(|e| e.to_string())??;
 
@@ -457,6 +505,15 @@ pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: Str
                 }
             }
         }
+
+        // Best effort: an install still succeeds when Nexus cannot say which file this was
+        let archive_name = Path::new(&archive_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let files = crate::api::fetch_mod_files("readyornot", mod_id_num).await.unwrap_or_default();
+        let file = match file_id {
+            Some(id) => files.iter().find(|f| f.file_id == id),
+            None => crate::api::match_file(&archive_name, &files),
+        };
+        set_installed_file(&target_dir, file);
     }
 
     set_enabled_flag(&target_dir, was_enabled);
@@ -470,16 +527,16 @@ pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: Str
 }
 
 #[cfg(unix)]
-fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(src, dst)
 }
 
 #[cfg(windows)]
-fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
 }
 
-fn is_deployable(path: &Path) -> bool {
+pub(crate) fn is_deployable(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     matches!(ext.as_str(), "pak" | "ucas" | "utoc")
 }
@@ -524,7 +581,13 @@ fn entry_present(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
-pub(crate) fn unlink_mod(paks_dir: &Path, key: &str) -> Result<usize, String> {
+/// Removes the key's pak links and the loose game files it placed. Returns how many were removed.
+pub(crate) fn unlink_mod(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<usize, String> {
+    let loose = crate::loose::undeploy(mods_dir, key)?;
+    unlink_paks(paks_dir, key).map(|paks| paks + loose)
+}
+
+fn unlink_paks(paks_dir: &Path, key: &str) -> Result<usize, String> {
     let prefix = link_prefix(key);
     let entries = match fs::read_dir(paks_dir) {
         Ok(e) => e,
@@ -553,6 +616,7 @@ pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
     if !mods_dir.exists() {
         return 0;
     }
+    let loose = crate::loose::sweep(mods_dir);
     let Ok(entries) = fs::read_dir(paks_dir) else {
         return 0;
     };
@@ -569,12 +633,169 @@ pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
             }
         }
     }
-    removed
+    removed + loose
 }
 
 #[cfg(windows)]
-pub(crate) fn sweep_orphans(_paks_dir: &Path, _mods_dir: &Path) -> usize {
-    0
+pub(crate) fn sweep_orphans(_paks_dir: &Path, mods_dir: &Path) -> usize {
+    if !mods_dir.exists() {
+        return 0;
+    }
+    crate::loose::sweep(mods_dir)
+}
+
+/// Sets the file by hand for a mod installed before files were recorded. A pack with the mod then has a change to publish.
+fn record_mod_file(mods_dir: &Path, key: &str, file: &crate::api::NexusFile) -> Result<(), String> {
+    ensure_editable(mods_dir, key)?;
+    set_installed_file(&resolve_key(mods_dir, key)?, Some(file));
+    mark_dirty(mods_dir, key);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_mod_file(app_handle: tauri::AppHandle, key: String, file_id: u64) -> Result<(), String> {
+    let mods_dir = get_mods_dir(&app_handle)?;
+    ensure_editable(&mods_dir, &key)?;
+    let file = listed_file(&mods_dir, &key, file_id).await?;
+    record_mod_file(&mods_dir, &key, &file)
+}
+
+async fn listed_file(mods_dir: &Path, key: &str, file_id: u64) -> Result<crate::api::NexusFile, String> {
+    let nexus_id = scan_dir(mods_dir).into_iter().find(|m| m.id == key).and_then(|m| m.nexus_mod_id)
+        .ok_or("This mod has no Nexus id")?;
+    let files = crate::api::fetch_mod_files("readyornot", nexus_id).await?;
+    files.into_iter().find(|f| f.file_id == file_id).ok_or_else(|| "That file is no longer listed on Nexus".to_string())
+}
+
+/// Changes one addon's entry in metadata.json and keeps the rest of it. Errors when there is no readable metadata.json.
+fn edit_addon_entry(mod_dir: &Path, filename: &str, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
+    let path = mod_dir.join("metadata.json");
+    let mut root: Value = fs::read_to_string(&path).ok().and_then(|c| serde_json::from_str(&c).ok())
+        .ok_or_else(|| format!("Could not read {}", path.display()))?;
+    let obj = root.as_object_mut().ok_or("metadata.json is not an object")?;
+    let addons = obj.entry("addons").or_insert_with(|| serde_json::json!({}));
+    if !addons.is_object() {
+        *addons = serde_json::json!({});
+    }
+    let entry = addons.as_object_mut().unwrap().entry(filename.to_string()).or_insert_with(|| serde_json::json!({}));
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    edit(entry.as_object_mut().unwrap());
+    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("Could not write {}: {}", path.display(), e))
+}
+
+/// Sets the file by hand for an addon added before files were recorded
+fn record_addon_file(mods_dir: &Path, key: &str, filename: &str, file: &crate::api::NexusFile) -> Result<(), String> {
+    ensure_editable(mods_dir, key)?;
+    let mod_dir = resolve_key(mods_dir, key)?;
+    if filename.contains(['/', '\\']) || !mod_dir.join("addons").join(filename).is_file() {
+        return Err(format!("Addon file not found: {}", filename));
+    }
+    let value = serde_json::to_value(file).map_err(|e| e.to_string())?;
+    edit_addon_entry(&mod_dir, filename, |e| { e.insert("file".to_string(), value); })?;
+    mark_dirty(mods_dir, key);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_addon_file(app_handle: tauri::AppHandle, key: String, filename: String, file_id: u64) -> Result<(), String> {
+    let mods_dir = get_mods_dir(&app_handle)?;
+    ensure_editable(&mods_dir, &key)?;
+    let file = listed_file(&mods_dir, &key, file_id).await?;
+    record_addon_file(&mods_dir, &key, &filename, &file)
+}
+
+/// A mod or addon with no file recorded that would be looked up
+fn files_unknown(m: &ModInfo) -> bool {
+    m.installed_file.is_none() || m.addons.iter().any(|a| a.file.is_none())
+}
+
+/// Records the files of a mod and its addons where sole_main_file and only_current_file are sure of them.
+/// Returns how many were recorded, none while the pack is busy.
+fn auto_record_file(mods_dir: &Path, m: &ModInfo, files: &[crate::api::NexusFile]) -> usize {
+    let main = crate::api::sole_main_file(files, &m.version);
+    // An addon only follows the main file the mod is known to be on
+    let for_addons = crate::api::only_current_file(files, &m.version)
+        .filter(|f| m.installed_file.as_ref().is_none_or(|known| known.file_id == f.file_id));
+    if main.is_none() && for_addons.is_none() {
+        return 0;
+    }
+    let _op = match crate::packs::parse_key(&m.id) {
+        Ok(crate::packs::KeyKind::Pack { pack_id, .. }) => match OpGuard::begin(&mods_dir.join(pack_id), OpKind::Local) {
+            Some(op) => Some(op),
+            None => return 0,
+        },
+        _ => None,
+    };
+    let mut set = 0;
+    if let (None, Some(file)) = (&m.installed_file, main) {
+        set += record_mod_file(mods_dir, &m.id, file).is_ok() as usize;
+    }
+    if let Some(file) = for_addons {
+        for addon in m.addons.iter().filter(|a| a.file.is_none()) {
+            set += record_addon_file(mods_dir, &m.id, &addon.filename, file).is_ok() as usize;
+        }
+    }
+    set
+}
+
+// Mods already looked up this session, so each refresh does not ask Nexus about them again
+static FILE_LOOKUPS: std::sync::Mutex<Option<std::collections::BTreeSet<(PathBuf, String)>>> = std::sync::Mutex::new(None);
+static FILLING_FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the file of every editable mod with none recorded when there is only one it can be. Returns how many were set.
+#[tauri::command]
+pub async fn fill_unknown_mod_files(app_handle: tauri::AppHandle) -> Result<usize, String> {
+    use std::sync::atomic::Ordering;
+    if crate::config::get_api_key()?.is_none() || FILLING_FILES.swap(true, Ordering::SeqCst) {
+        return Ok(0);
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            FILLING_FILES.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _done = Done;
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let mut set = 0;
+    for m in scan_dir(&mods_dir) {
+        let Some(nexus_id) = m.nexus_mod_id else { continue };
+        if !files_unknown(&m) || m.version.is_empty() || ensure_editable(&mods_dir, &m.id).is_err() {
+            continue;
+        }
+        let first_look = FILE_LOOKUPS.lock().unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert((mods_dir.clone(), m.id.clone()));
+        if !first_look {
+            continue;
+        }
+        match crate::api::fetch_mod_files("readyornot", nexus_id).await {
+            Ok(files) => set += auto_record_file(&mods_dir, &m, &files),
+            Err(e) => println!("[FILES] Could not list files for {}: {}", m.id, e),
+        }
+    }
+    Ok(set)
+}
+
+/// Records which Nexus file the mod's files came from, or forgets it when that is not known
+fn set_installed_file(mod_dir: &Path, file: Option<&crate::api::NexusFile>) {
+    let metadata_path = mod_dir.join("metadata.json");
+    let mut parsed = fs::read_to_string(&metadata_path)
+        .ok()
+        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = parsed.as_object_mut() {
+        match file.and_then(|f| serde_json::to_value(f).ok()) {
+            Some(value) => obj.insert("installed_file".to_string(), value),
+            None => obj.remove("installed_file"),
+        };
+    }
+    if let Ok(json_str) = serde_json::to_string_pretty(&parsed) {
+        fs::write(&metadata_path, json_str).ok();
+    }
 }
 
 pub(crate) fn set_enabled_flag(mod_dir: &Path, enabled: bool) {
@@ -599,22 +820,43 @@ pub(crate) fn enable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<
     if let Some(nexus_id) = nexus_id {
         for other in scan_dir(mods_dir) {
             if other.id != key && other.nexus_mod_id == Some(nexus_id) && parse_key(&other.id).is_ok() {
-                unlink_mod(paks_dir, &other.id)?;
+                unlink_mod(mods_dir, paks_dir, &other.id)?;
                 set_enabled_flag(&resolve_key(mods_dir, &other.id)?, false);
             }
         }
     }
 
-    unlink_mod(paks_dir, key)?;
+    unlink_mod(mods_dir, paks_dir, key)?;
     fs::create_dir_all(paks_dir).map_err(|e| format!("Failed to create Paks directory: {}", e))?;
 
-    let result = link_mod_files(&mod_dir, paks_dir, key);
+    let result = link_mod_files(&mod_dir, paks_dir, key)
+        .and_then(|_| crate::loose::deploy(mods_dir, paks_dir, key, &mod_dir).map(|_| ()));
     if let Err(e) = result {
-        let _ = unlink_mod(paks_dir, key);
+        let _ = unlink_mod(mods_dir, paks_dir, key);
         return Err(e);
     }
 
     set_enabled_flag(&mod_dir, true);
+    crate::loose::clear_turned_off(mods_dir, key);
+    Ok(())
+}
+
+/// Turning on a mod that would place nothing is refused with the reason, instead of looking done
+fn check_enable(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
+    let mod_dir = resolve_key(mods_dir, key)?;
+    if !planned_links(&mod_dir, paks_dir, key).is_empty() {
+        return Ok(());
+    }
+    let loose = crate::loose::loose_files(&mod_dir).len();
+    if loose == 0 {
+        return Err("This mod has no .pak files and no game files, so there is nothing to turn on".to_string());
+    }
+    if crate::loose::mod_rules(&mod_dir).is_empty() {
+        return Err(format!(
+            "This mod has no .pak files, and its {} game files are not set up yet. Open the mod's details and press Set up game files.",
+            loose
+        ));
+    }
     Ok(())
 }
 
@@ -686,18 +928,23 @@ fn link_mod_files(mod_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), Stri
 
 // Rollback relinking: creates only the links that are gone, so a partly unlinked key is made whole.
 pub(crate) fn link_missing(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
-    for (src, link, addon) in planned_links(&resolve_key(mods_dir, key)?, paks_dir, key) {
+    let mod_dir = resolve_key(mods_dir, key)?;
+    for (src, link, addon) in planned_links(&mod_dir, paks_dir, key) {
         if !entry_present(&link) {
             create_planned(&src, &link, addon)?;
         }
     }
+    // Deploying is all or nothing, so a record means every file is placed
+    if !crate::loose::is_deployed(mods_dir, key) {
+        crate::loose::deploy(mods_dir, paks_dir, key, &mod_dir)?;
+    }
     Ok(())
 }
 
-fn disable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
+pub(crate) fn disable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
     parse_key(key)?;
     let mod_dir = resolve_key(mods_dir, key)?;
-    unlink_mod(paks_dir, key)?;
+    unlink_mod(mods_dir, paks_dir, key)?;
     set_enabled_flag(&mod_dir, false);
     Ok(())
 }
@@ -709,6 +956,7 @@ pub async fn toggle_mod(app_handle: tauri::AppHandle, mod_id: String, enable: bo
     let paks_dir = get_paks_dir(&app_handle)?;
     let mods_dir = get_mods_dir(&app_handle)?;
     if enable {
+        check_enable(&mods_dir, &paks_dir, &mod_id)?;
         enable_key(&mods_dir, &paks_dir, &mod_id)
     } else {
         disable_key(&mods_dir, &paks_dir, &mod_id)
@@ -771,7 +1019,7 @@ fn relocate(
     let replaced_enabled = replaced && flag_enabled(&to);
     let aside = to.with_file_name(format!(".replaced-{}", uuid::Uuid::new_v4()));
 
-    let unlink = |key: &str| paks_dir.map_or(Ok(0), |p| unlink_mod(p, key));
+    let unlink = |key: &str| paks_dir.map_or(Ok(0), |p| unlink_mod(mods_dir, p, key));
     let restore = |moved: bool, parked: bool| {
         if moved {
             let _ = fs::rename(&to, &from);
@@ -938,7 +1186,7 @@ fn apply_keys(mods_dir: &Path, paks_dir: &Path, keys: &[String]) -> Result<Apply
         if wanted.contains(&m.id) || parse_key(&m.id).is_err() {
             continue;
         }
-        let had_links = unlink_mod(paks_dir, &m.id)? > 0;
+        let had_links = unlink_mod(mods_dir, paks_dir, &m.id)? > 0;
         disable_key(mods_dir, paks_dir, &m.id)?;
         if had_links || m.enabled {
             summary.disabled += 1;
@@ -1011,7 +1259,7 @@ pub(crate) fn remove_pack_dir(mods_dir: &Path, paks_dir: Option<&Path>, pack_id:
             continue;
         }
         if let Some(paks_dir) = paks_dir {
-            unlink_mod(paks_dir, &key)?;
+            unlink_mod(mods_dir, paks_dir, &key)?;
         }
         if let Err(e) = clear_enabled_flag(&pack_dir.join(&name)) {
             eprintln!("[VFS] Could not turn off {} before deleting it: {}", key, e);
@@ -1074,7 +1322,7 @@ fn write_fork_changelog(pack_dir: &Path, source: &PackManifest, staged: &Path) {
                 Some(record) => record.hash.clone(),
                 None => {
                     let files = crate::hashing::hash_mod_files_cached(&dir, id, &source.local_hashes, &mut BTreeMap::new(), &mut |_| {})?;
-                    crate::hashing::mod_hash(files.iter().map(|f| (f.path.as_str(), f.sha256.as_str())), &crate::hashing::addon_states(&dir))
+                    crate::hashing::dir_mod_hash(&dir, &files)
                 }
             };
             base.mods.insert(id.clone(), crate::packs::ModState { name, version: meta_version(meta.as_ref()), hash, nexus_mod_id: id.parse().ok() });
@@ -1229,38 +1477,104 @@ pub async fn get_pack_size(app_handle: tauri::AppHandle, pack_id: String) -> Res
     tauri::async_runtime::spawn_blocking(move || pack_size(&pack_dir)).await.map_err(|e| e.to_string())
 }
 
-fn zip_dir(
-    dir: &Path,
-    prefix: &str,
-    writer: &mut zip::ZipWriter<std::fs::File>,
-    options: zip::write::SimpleFileOptions,
-) -> Result<(), String> {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let new_prefix = if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}/{}", prefix, name)
-            };
-            
-            if path.is_dir() {
-                writer.add_directory(&format!("{}/", new_prefix), options).map_err(|e| e.to_string())?;
-                zip_dir(&path, &new_prefix, writer, options)?;
-            } else {
-                writer.start_file(&new_prefix, options).map_err(|e| e.to_string())?;
-                if let Ok(mut f) = std::fs::File::open(&path) {
-                    std::io::copy(&mut f, writer).map_err(|e| e.to_string())?;
-                }
-            }
+enum ZipItem {
+    Dir(String),
+    File(String, PathBuf, u64),
+}
+
+// Every folder and file under `dir`, named as they go in the zip. A folder that cannot be read fails the export.
+fn zip_items(dir: &Path, prefix: &str, out: &mut Vec<ZipItem>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {}", dir.display(), e))?;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("Failed to read {}: {}", dir.display(), e))?.path();
+        let name = format!("{}/{}", prefix, path.file_name().unwrap_or_default().to_string_lossy());
+        if path.is_dir() {
+            out.push(ZipItem::Dir(format!("{}/", name)));
+            zip_items(&path, &name, out)?;
+        } else {
+            let size = fs::metadata(&path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?.len();
+            out.push(ZipItem::File(name, path, size));
         }
     }
     Ok(())
 }
 
-fn write_pack_zip(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)]) -> Result<(), String> {
-    let file = std::fs::File::create(out).map_err(|e| e.to_string())?;
+// Keyed by mods folder and preset name
+static PRESET_EXPORTS: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, String)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn preset_exports() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<(PathBuf, String)>> {
+    PRESET_EXPORTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marks a saved preset's export as running until dropped. A preset has no pack folder for an OpGuard.
+pub(crate) struct PresetExport((PathBuf, String));
+
+impl PresetExport {
+    pub(crate) fn begin(mods_dir: &Path, name: &str) -> Result<PresetExport, String> {
+        let entry = (mods_dir.to_path_buf(), name.to_string());
+        if !preset_exports().insert(entry.clone()) {
+            return Err(format!("{} is busy, try again when it finishes", name));
+        }
+        Ok(PresetExport(entry))
+    }
+}
+
+impl Drop for PresetExport {
+    fn drop(&mut self) {
+        preset_exports().remove(&self.0);
+    }
+}
+
+/// Saved presets in mods_dir being exported, keyed as their progress is
+pub(crate) fn exporting_presets(mods_dir: &Path) -> Vec<PackRef> {
+    preset_exports()
+        .iter()
+        .filter(|(dir, _)| dir == mods_dir)
+        .map(|(_, name)| PackRef { pack_id: export_op_key(name), name: name.clone(), version: None })
+        .collect()
+}
+
+/// The id export progress is reported under: the pack id, or `preset:<name>` for a saved preset
+fn export_op_key(preset_name: &str) -> String {
+    match preset_name.strip_prefix("pack:") {
+        Some(pack_id) => pack_id.to_string(),
+        None => format!("preset:{}", preset_name),
+    }
+}
+
+/// Writes the zip, reporting progress as stage `exporting`. A failed export removes the partial zip.
+fn write_pack_zip(
+    out: &Path,
+    preset_json: &Value,
+    folders: &[(String, PathBuf)],
+    op_key: &str,
+    cancel: &dyn Fn() -> bool,
+    emit: &mut dyn FnMut(Progress),
+) -> Result<(), String> {
+    let result = write_zip_items(out, preset_json, folders, op_key, cancel, emit);
+    if result.is_err() {
+        let _ = fs::remove_file(out);
+    }
+    result
+}
+
+fn write_zip_items(
+    out: &Path,
+    preset_json: &Value,
+    folders: &[(String, PathBuf)],
+    op_key: &str,
+    cancel: &dyn Fn() -> bool,
+    emit: &mut dyn FnMut(Progress),
+) -> Result<(), String> {
+    let mut items = Vec::new();
+    for (name, src) in folders {
+        items.push(ZipItem::Dir(format!("{}/", name)));
+        zip_items(src, name, &mut items)?;
+    }
+    let total = items.iter().filter(|i| matches!(i, ZipItem::File(..))).count();
+    let overall_total: u64 = items.iter().map(|i| if let ZipItem::File(_, _, size) = i { *size } else { 0 }).sum();
+
+    let file = fs::File::create(out).map_err(|e| format!("Failed to create {}: {}", out.display(), e))?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored);
@@ -1268,12 +1582,50 @@ fn write_pack_zip(out: &Path, preset_json: &Value, folders: &[(String, PathBuf)]
     zip.start_file("preset.json", options).map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut zip, preset_json.to_string().as_bytes()).map_err(|e| e.to_string())?;
 
-    for (name, src) in folders {
-        zip.add_directory(&format!("{}/", name), options).map_err(|e| e.to_string())?;
-        zip_dir(src, name, &mut zip, options)?;
+    let mut throttle = crate::publish::Throttle::new();
+    let mut done = 0usize;
+    let mut overall_done = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    for item in &items {
+        let (name, path, size) = match item {
+            ZipItem::Dir(name) => {
+                zip.add_directory(name.as_str(), options).map_err(|e| e.to_string())?;
+                continue;
+            }
+            ZipItem::File(name, path, size) => (name, path, *size),
+        };
+        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string());
+        let progress = |bytes_done: u64, overall_done: u64, done: usize| {
+            crate::publish::progress_event(op_key, "exporting", done, total, file_name.as_deref(), (bytes_done, size))
+                .overall(overall_done, overall_total)
+        };
+        if throttle.ready() {
+            emit(progress(0, overall_done, done));
+        }
+
+        let mut src = fs::File::open(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        zip.start_file(name.as_str(), options.large_file(size >= u32::MAX as u64)).map_err(|e| e.to_string())?;
+        let mut bytes_done = 0u64;
+        loop {
+            if cancel() {
+                return Err(crate::server::CANCELLED.to_string());
+            }
+            let n = std::io::Read::read(&mut src, &mut buf).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(&mut zip, &buf[..n]).map_err(|e| format!("Failed to write {}: {}", out.display(), e))?;
+            bytes_done += n as u64;
+            overall_done += n as u64;
+            if throttle.ready() {
+                emit(progress(bytes_done, overall_done, done));
+            }
+        }
+        done += 1;
     }
 
     zip.finish().map_err(|e| format!("Failed to complete zip: {}", e))?;
+    emit(crate::publish::progress_event(op_key, "exporting", total, total, None, (0, 0)).overall(overall_done, overall_total));
     Ok(())
 }
 
@@ -1326,25 +1678,38 @@ fn export_plan(
 }
 
 #[tauri::command]
-pub async fn export_preset(app_handle: tauri::AppHandle, preset_name: String, version: Option<String>) -> Result<(), String> {
-    let config = crate::config::load_config(app_handle.clone())?;
-    let mods_dir = get_mods_dir(&app_handle)?;
-    let (preset_json, folders) = export_plan(&mods_dir, &config.presets, &preset_name, version)?;
-    let file_name = preset_json["name"].as_str().unwrap_or("preset").to_string();
-
+pub async fn pick_export_path(file_name: String) -> Result<Option<String>, String> {
     let result = rfd::AsyncFileDialog::new()
         .set_title("Export Preset Zip Archive")
         .add_filter("zip", &["zip"])
         .set_file_name(&format!("{}.zip", file_name))
         .save_file()
         .await;
-        
-    let save_path = match result {
-        Some(f) => f.path().to_path_buf(),
-        None => return Err("Export cancelled".to_string()),
-    };
 
-    write_pack_zip(&save_path, &preset_json, &folders)
+    Ok(result.map(|f| f.path().to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn export_preset(app_handle: tauri::AppHandle, preset_name: String, version: Option<String>, save_path: String) -> Result<(), String> {
+    let config = crate::config::load_config(app_handle.clone())?;
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let (preset_json, folders) = export_plan(&mods_dir, &config.presets, &preset_name, version)?;
+    let op_key = export_op_key(&preset_name);
+    // A pack export holds the pack so nothing changes it mid zip, and so it can be cancelled. A saved preset has no folder to hold.
+    let (op, _preset) = match preset_name.strip_prefix("pack:") {
+        Some(pack_id) => (Some(OpGuard::begin_named(&mods_dir.join(pack_id), OpKind::Export, preset_json["name"].as_str().unwrap_or(pack_id))?), None),
+        None => (None, Some(PresetExport::begin(&mods_dir, &preset_name)?)),
+    };
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut emit = |p: Progress| {
+            let _ = handle.emit("pack-progress", p);
+        };
+        let cancel = || op.as_ref().is_some_and(OpGuard::cancelled);
+        write_pack_zip(Path::new(&save_path), &preset_json, &folders, &op_key, &cancel, &mut emit)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1557,7 +1922,8 @@ pub(crate) fn plan_import(archive: &PackArchive, mods_dir: &Path) -> Result<Impo
     for (id, meta) in &archive.folders {
         if on_disk.contains(id) {
             let disk_meta = plan.installed.as_ref().and_then(|d| read_meta(&d.join(id)));
-            if meta_version(disk_meta.as_ref()) != meta_version(meta.as_ref()) {
+            let files = |m: &Option<Value>| crate::hashing::recorded_files(m.as_ref());
+            if meta_version(disk_meta.as_ref()) != meta_version(meta.as_ref()) || files(&disk_meta) != files(meta) {
                 plan.changed.push(mod_ref(key(id), id, meta.as_ref()));
             }
         } else {
@@ -1759,7 +2125,7 @@ pub(crate) fn swap_pack(mods_dir: &Path, paks_dir: &Path, staging: &Path, staged
     let old_dir = mods_dir.join(pack_folder_name(mods_dir, pack_id));
     let mut linked: Vec<String> = Vec::new();
     for key in &old_keys {
-        match unlink_mod(paks_dir, key) {
+        match unlink_mod(mods_dir, paks_dir, key) {
             Ok(0) => {}
             Ok(_) => linked.push(key.clone()),
             Err(e) => {
@@ -1831,7 +2197,7 @@ pub(crate) fn finish_import(archive: &PackArchive, plan: ImportPlan, mods_dir: &
     for m in &plan.superseded {
         let dir = mods_dir.join(&m.key);
         superseded_ids.push(m.key.clone());
-        if unlink_mod(paks_dir, &m.key).is_err() || fs::remove_dir_all(&dir).is_err() {
+        if unlink_mod(mods_dir, paks_dir, &m.key).is_err() || fs::remove_dir_all(&dir).is_err() {
             failed_deletes.push(dir.display().to_string());
         }
     }
@@ -1938,34 +2304,84 @@ pub async fn install_addon(app_handle: tauri::AppHandle, mod_id: String, archive
         return Err(format!("Unsupported addon format: .{}", extension));
     }
     
-    let metadata_path = mod_dir.join("metadata.json");
-    if let Ok(content) = std::fs::read_to_string(&metadata_path) {
-        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-            let addons_obj = parsed.as_object_mut()
-                .unwrap()
-                .entry("addons")
-                .or_insert_with(|| serde_json::json!({}));
-            
-            if let Some(obj) = addons_obj.as_object_mut() {
-                for fname in &added_files {
-                    obj.insert(fname.clone(), serde_json::json!({ "enabled": false }));
-                }
-            }
-            
-            if let Ok(json_str) = serde_json::to_string_pretty(&parsed) {
-                std::fs::write(&metadata_path, json_str).ok();
-            }
-        }
-    }
-    
+    // Best effort, a Nexus failure still adds the addon
+    let nexus_id = match parse_key(&mod_id) {
+        Ok(KeyKind::Loose(id)) | Ok(KeyKind::Pack { nexus_id: id, .. }) => Some(id),
+        Err(_) => None,
+    };
+    let files = match nexus_id {
+        Some(id) => crate::api::fetch_mod_files("readyornot", id).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let archive_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    record_added_addons(&mod_dir, &added_files, crate::api::match_file(&archive_name, &files));
+
     mark_dirty(&mods_dir, &mod_id);
     Ok(added_files)
 }
 
-pub(crate) fn get_paks_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+/// A freshly added addon starts disabled, with the file it came from or none
+fn record_added_addons(mod_dir: &Path, added: &[String], file: Option<&crate::api::NexusFile>) {
+    let value = file.and_then(|f| serde_json::to_value(f).ok());
+    for fname in added {
+        edit_addon_entry(mod_dir, fname, |e| {
+            e.clear();
+            e.insert("enabled".to_string(), Value::Bool(false));
+            if let Some(v) = &value {
+                e.insert("file".to_string(), v.clone());
+            }
+        }).ok();
+    }
+}
+
+/// Copies the real game's folders into `fake`, each file a few bytes naming its path.
+/// Only reads `real`. Links are skipped, so the installed app's mod links are not copied.
+fn build_stand_in_game(real: &Path, fake: &Path) -> Result<(), String> {
+    fn walk(real: &Path, fake: &Path, rel: &Path) -> Result<(), String> {
+        let Ok(entries) = fs::read_dir(real.join(rel)) else { return Ok(()) };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else { continue };
+            let rel = rel.join(entry.file_name());
+            let out = fake.join(&rel);
+            if kind.is_dir() {
+                fs::create_dir_all(&out).map_err(|e| format!("Failed to create {}: {}", out.display(), e))?;
+                walk(real, fake, &rel)?;
+            } else if kind.is_file() {
+                let label = format!("stand-in for {}", rel.to_string_lossy().replace('\\', "/"));
+                fs::write(&out, label).map_err(|e| format!("Failed to create {}: {}", out.display(), e))?;
+            }
+        }
+        Ok(())
+    }
+    for dir in ["ReadyOrNot/Content/Paks", "ReadyOrNot/Binaries/Win64"] {
+        let out = fake.join(dir);
+        fs::create_dir_all(&out).map_err(|e| format!("Failed to create {}: {}", out.display(), e))?;
+    }
+    walk(real, fake, Path::new(""))
+}
+
+/// The game folder mods are deployed into. Dev builds use a stand-in under the dev app folder,
+/// built once from the real game, so nothing a dev build does reaches the real install.
+pub(crate) fn get_game_root(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
     let config = crate::config::load_config(app_handle.clone()).map_err(|e| e.to_string())?;
-    let game_path_str = config.game_path.ok_or("Game installation path is not set!")?;
-    let mut paks_dir = PathBuf::from(game_path_str);
+    let game_path = PathBuf::from(config.game_path.ok_or("Game installation path is not set!")?);
+    if !cfg!(debug_assertions) {
+        return Ok(game_path);
+    }
+    let fake = crate::config::app_dir(app_handle)?.join("game");
+    if !fake.exists() {
+        let real = if game_path.ends_with("Paks") {
+            game_path.ancestors().nth(3).map(Path::to_path_buf).unwrap_or(game_path)
+        } else {
+            game_path
+        };
+        build_stand_in_game(&real, &fake)?;
+    }
+    Ok(fake)
+}
+
+pub(crate) fn get_paks_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let mut paks_dir = get_game_root(app_handle)?;
     if !paks_dir.ends_with("Paks") {
         paks_dir.push("ReadyOrNot");
         paks_dir.push("Content");
@@ -2005,18 +2421,8 @@ pub async fn toggle_addon(app_handle: tauri::AppHandle, mod_id: String, filename
         }
     }
     
-    let metadata_path = mod_dir.join("metadata.json");
-    if let Ok(content) = std::fs::read_to_string(&metadata_path) {
-        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(addons_obj) = parsed.get_mut("addons").and_then(|a| a.as_object_mut()) {
-                addons_obj.insert(filename.clone(), serde_json::json!({ "enabled": enable }));
-            }
-            if let Ok(json_str) = serde_json::to_string_pretty(&parsed) {
-                std::fs::write(&metadata_path, json_str).ok();
-            }
-        }
-    }
-    
+    edit_addon_entry(&mod_dir, &filename, |e| { e.insert("enabled".to_string(), Value::Bool(enable)); }).ok();
+
     mark_dirty(&mods_dir, &mod_id);
     Ok(())
 }
@@ -2063,6 +2469,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stand_in_game_mirrors_the_real_one_without_touching_it() {
+        let real = scratch("real-game");
+        for f in ["ReadyOrNot/Content/Paks/pakchunk0-Windows.pak", "ReadyOrNot/Binaries/Win64/ReadyOrNot.exe"] {
+            let p = real.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"real bytes").unwrap();
+        }
+        fs::create_dir_all(real.join("ReadyOrNot/Content/FMOD")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real.join("ReadyOrNot/Binaries/Win64/ReadyOrNot.exe"), real.join("ReadyOrNot/Content/Paks/3063_x.pak")).unwrap();
+
+        let fake = scratch("fake-game").join("game");
+        build_stand_in_game(&real, &fake).unwrap();
+
+        let pak = fake.join("ReadyOrNot/Content/Paks/pakchunk0-Windows.pak");
+        assert_eq!(fs::read_to_string(&pak).unwrap(), "stand-in for ReadyOrNot/Content/Paks/pakchunk0-Windows.pak");
+        assert!(fake.join("ReadyOrNot/Binaries/Win64/ReadyOrNot.exe").is_file());
+        assert!(fake.join("ReadyOrNot/Content/FMOD").is_dir());
+        assert!(!fake.join("ReadyOrNot/Content/Paks/3063_x.pak").exists());
+        assert_eq!(fs::read(real.join("ReadyOrNot/Content/Paks/pakchunk0-Windows.pak")).unwrap(), b"real bytes");
+    }
+
+    #[test]
+    fn stand_in_game_without_a_real_one_still_has_the_mod_folders() {
+        let fake = scratch("fake-bare").join("game");
+        build_stand_in_game(&fake.with_file_name("missing"), &fake).unwrap();
+        assert!(fake.join("ReadyOrNot/Content/Paks").is_dir());
+        assert!(fake.join("ReadyOrNot/Binaries/Win64").is_dir());
     }
 
     #[test]
@@ -2116,7 +2553,7 @@ mod tests {
             assert_eq!(archive_kind(&saved_as_zip).unwrap(), kind);
 
             let target = mods.join("5543");
-            replace_from_archive(&mods, None, "5543", &target, &saved_as_zip, false).unwrap();
+            replace_from_archive(&mods, None, "5543", &target, &saved_as_zip, false, &mut |_, _| {}).unwrap();
             assert_eq!(fs::read(target.join("Mod/a.pak")).unwrap(), b"pak-a ".repeat(200));
         }
         assert_eq!(archive_kind(&zip).unwrap(), ArchiveKind::Zip);
@@ -2140,7 +2577,7 @@ mod tests {
         let junk = mods.join("junk.zip");
         fs::write(&junk, b"not a zip").unwrap();
 
-        let err = replace_from_archive(&mods, None, "5543", &target, &junk, false).unwrap_err();
+        let err = replace_from_archive(&mods, None, "5543", &target, &junk, false, &mut |_, _| {}).unwrap_err();
         assert!(err.starts_with("Invalid zip archive"), "{err}");
         assert_eq!(fs::read(target.join("old.pak")).unwrap(), b"old");
         assert!(leftover_staging(&mods).is_empty());
@@ -2155,7 +2592,7 @@ mod tests {
         let archive = mods.join("mod.zip");
         write_zip(&archive, &[("Mod/new.pak", b"new")]);
 
-        replace_from_archive(&mods, None, "5543", &target, &archive, false).unwrap();
+        replace_from_archive(&mods, None, "5543", &target, &archive, false, &mut |_, _| {}).unwrap();
         assert!(!target.join("old.pak").exists());
         assert_eq!(fs::read(target.join("Mod/new.pak")).unwrap(), b"new");
         assert!(leftover_staging(&mods).is_empty());
@@ -2167,9 +2604,24 @@ mod tests {
         let pak = mods.join("solo.pak");
         fs::write(&pak, b"pak").unwrap();
 
-        replace_from_archive(&mods, None, "5543", &mods.join("5543"), &pak, false).unwrap();
+        replace_from_archive(&mods, None, "5543", &mods.join("5543"), &pak, false, &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(mods.join("5543/solo.pak")).unwrap(), b"pak");
         assert!(leftover_staging(&mods).is_empty());
+    }
+
+    #[test]
+    fn enabling_a_mod_that_places_nothing_is_refused() {
+        let root = scratch("check-enable");
+        let (mods, paks) = (root.join("mods"), root.join("paks"));
+        put(&mods.join("1"), "readme.txt", b"x");
+        assert!(check_enable(&mods, &paks, "1").unwrap_err().contains("nothing to turn on"));
+        put(&mods.join("2"), "VO/a.ogg", b"x");
+        assert!(check_enable(&mods, &paks, "2").unwrap_err().contains("not set up"));
+        fs::write(mods.join("2/metadata.json"), r#"{"deploy": [{"from": "VO", "to": "ReadyOrNot/Content/VO_MOD"}]}"#).unwrap();
+        assert!(check_enable(&mods, &paks, "2").is_ok());
+        put(&mods.join("3"), "a.pak", b"x");
+        put(&mods.join("3"), "VO/a.ogg", b"x");
+        assert!(check_enable(&mods, &paks, "3").is_ok(), "the paks still go in");
     }
 
     #[test]
@@ -2183,6 +2635,20 @@ mod tests {
         let got: Vec<_> = collect_deployables(&m).iter()
             .map(|p| p.strip_prefix(&m).unwrap().to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(got, ["a.UTOC", "a.pak", "a.ucas", "sub/b.pak"]);
+    }
+
+    #[test]
+    fn scan_reads_loose_count_and_deploy_rules() {
+        let m = scratch("loose-scan");
+        put(&m, "183/AUSSIE_OPERATOR/SWATJudge/a.wav", b"x");
+        put(&m, "183/metadata.json", br#"{"name": "Aussie", "deploy": [{"from": "AUSSIE_OPERATOR/SWATJudge", "to": "ReadyOrNot/Content/VO/SWATJudge"}]}"#);
+        put(&m, "200/a.pak", b"x");
+        let mods = scan_dir(&m);
+        let aussie = mods.iter().find(|x| x.id == "183").unwrap();
+        assert_eq!(aussie.loose_count, 1);
+        assert_eq!(aussie.deploy, [crate::loose::DeployRule { from: "AUSSIE_OPERATOR/SWATJudge".into(), to: "ReadyOrNot/Content/VO/SWATJudge".into() }]);
+        let plain = mods.iter().find(|x| x.id == "200").unwrap();
+        assert_eq!((plain.loose_count, plain.deploy.len()), (0, 0));
     }
 
     #[test]
@@ -2225,13 +2691,65 @@ mod tests {
         ]);
     }
 
+    // mods and a game whose Paks folder is where the manager expects, and a mod with a pak and voice lines
+    fn loose_setup(name: &str, key: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = scratch(name);
+        let (m, game) = (root.join("mods"), root.join("game"));
+        let p = game.join("ReadyOrNot/Content/Paks");
+        fs::create_dir_all(&p).unwrap();
+        put(&m, &format!("{}/a.pak", key), b"pak");
+        put(&m, &format!("{}/SWATJudge/x.ogg", key), b"ogg");
+        put(&m, &format!("{}/metadata.json", key),
+            br#"{"name": "Aussie Judge", "deploy": [{"from": "SWATJudge", "to": "ReadyOrNot/Content/VO_MOD/SWATJudge"}]}"#);
+        (m, game, p)
+    }
+
+    #[test]
+    fn enabling_places_loose_files_and_disabling_removes_them() {
+        let (m, game, p) = loose_setup("loose-toggle", "183");
+        let voice = game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/x.ogg");
+        enable_key(&m, &p, "183").unwrap();
+        assert_eq!(fs::read(&voice).unwrap(), b"ogg");
+        assert!(p.join("183_a.pak").symlink_metadata().is_ok());
+        disable_key(&m, &p, "183").unwrap();
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD").exists());
+        assert!(p.join("183_a.pak").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn a_loose_conflict_stops_the_enable_and_links_nothing() {
+        let (m, _game, p) = loose_setup("loose-enable-conflict", "183");
+        put(&m, "184/b.pak", b"pak");
+        put(&m, "184/SWATJudge/x.ogg", b"other");
+        put(&m, "184/metadata.json", br#"{"deploy": [{"from": "SWATJudge", "to": "ReadyOrNot/Content/VO_MOD/SWATJudge"}]}"#);
+        enable_key(&m, &p, "183").unwrap();
+        let err = enable_key(&m, &p, "184").unwrap_err();
+        assert!(err.contains("Aussie Judge"), "{err}");
+        assert!(p.join("184_b.pak").symlink_metadata().is_err());
+        assert!(!flag_enabled(&m.join("184")));
+    }
+
+    #[test]
+    fn enabling_a_pack_copy_moves_the_loose_files_over() {
+        let (m, game, p) = loose_setup("loose-swap", "183");
+        put(&m, "P/183/a.pak", b"pak");
+        put(&m, "P/183/SWATJudge/x.ogg", b"pack ogg");
+        put(&m, "P/183/metadata.json", br#"{"deploy": [{"from": "SWATJudge", "to": "ReadyOrNot/Content/VO_MOD/SWATJudge"}]}"#);
+        write_manifest(&m.join("P"), &PackManifest { pack_id: "P".into(), name: "P".into(), mod_ids: vec!["183".into()], ..Default::default() }).unwrap();
+        enable_key(&m, &p, "183").unwrap();
+        enable_key(&m, &p, "P/183").unwrap();
+        assert_eq!(fs::read(game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/x.ogg")).unwrap(), b"pack ogg");
+        assert!(!crate::loose::is_deployed(&m, "183") && crate::loose::is_deployed(&m, "P/183"));
+        assert!(!flag_enabled(&m.join("183")));
+    }
+
     #[test]
     fn unlink_mod_matches_whole_prefixes_only() {
         let p = scratch("paks");
         for f in ["12_a.pak", "12_addon_b.pak", "123_a.pak", "pakchunk0-Windows.pak",
                   "Casual-Shitters.3063_x.pak", "3063_x.pak"] { fs::write(p.join(f), b"x").unwrap(); }
-        assert_eq!(unlink_mod(&p, "12").unwrap(), 2);
-        assert_eq!(unlink_mod(&p, "Casual-Shitters/3063").unwrap(), 1);
+        assert_eq!(unlink_paks(&p, "12").unwrap(), 2);
+        assert_eq!(unlink_paks(&p, "Casual-Shitters/3063").unwrap(), 1);
         let mut left: Vec<_> = fs::read_dir(&p).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["123_a.pak", "3063_x.pak", "pakchunk0-Windows.pak"]);
@@ -2243,7 +2761,7 @@ mod tests {
         let p = scratch("dangling");
         std::os::unix::fs::symlink(p.join("gone.pak"), p.join("5543_gone.pak")).unwrap();
         assert!(entry_present(&p.join("5543_gone.pak")));
-        assert_eq!(unlink_mod(&p, "5543").unwrap(), 1);
+        assert_eq!(unlink_paks(&p, "5543").unwrap(), 1);
     }
 
     #[test]
@@ -2699,6 +3217,20 @@ mod tests {
     }
 
     #[test]
+    fn import_preview_counts_a_switched_file_at_the_same_version_as_changed() {
+        let m = own_pack("import-file");
+        let low = serde_json::json!({"name": "Vests", "version": "4", "installed_file": {"file_id": 1}});
+        fs::write(m.join("CS/3063/metadata.json"), low.to_string()).unwrap();
+        let archive = |meta: Value| PackArchive {
+            pack: PackRef { pack_id: "CS".into(), name: "Casual Shitters".into(), version: None },
+            folders: vec![("3063".into(), Some(meta))],
+        };
+        assert!(plan_import(&archive(low.clone()), &m).unwrap().changed.is_empty());
+        let ultra = serde_json::json!({"name": "Vests", "version": "4", "installed_file": {"file_id": 2}});
+        assert_eq!(plan_import(&archive(ultra), &m).unwrap().changed.len(), 1);
+    }
+
+    #[test]
     fn inspect_lists_removed_and_superseded() {
         let (m, p, z) = (scratch("mods"), scratch("paks"), scratch("zips"));
         upgrade_setup(&m, &p, &z);
@@ -2791,11 +3323,73 @@ mod tests {
         let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
         assert_eq!(json["version"], "1.5");
         assert_eq!(json["mod_ids"], serde_json::json!(["3311"]));
-        write_pack_zip(&out, &json, &folders).unwrap();
+        write_pack_zip(&out, &json, &folders, "CS", &|| false, &mut |_| {}).unwrap();
         let zip = zip::ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
         let entries: Vec<_> = zip.file_names().map(String::from).collect();
         assert!(entries.iter().all(|n| !n.contains("//")), "{:?}", entries);
         assert!(entries.contains(&"3311/addons/x.pak".to_string()));
+    }
+
+    #[test]
+    fn export_reports_progress_up_to_every_byte() {
+        let m = scratch("export-progress");
+        let out = scratch("export-progress-out").join("cs.zip");
+        cs_pack(&m);
+        put(&m, "CS/3311/big.pak", &vec![7u8; 3 * 1024 * 1024]);
+        let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
+        let mut events = Vec::new();
+        write_pack_zip(&out, &json, &folders, "CS", &|| false, &mut |p| events.push(p)).unwrap();
+
+        let last = events.last().unwrap();
+        assert!(events.iter().all(|p| p.stage == "exporting" && p.pack_id == "CS"));
+        assert_eq!((last.done, last.total), (3, 3));
+        assert_eq!((last.overall_done, last.overall_total), (3 * 1024 * 1024 + 2, 3 * 1024 * 1024 + 2));
+        assert!(events.windows(2).all(|w| w[0].overall_done <= w[1].overall_done));
+    }
+
+    #[test]
+    fn cancelled_export_leaves_no_zip() {
+        let m = scratch("export-cancel");
+        let out = scratch("export-cancel-out").join("cs.zip");
+        cs_pack(&m);
+        let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
+        let err = write_pack_zip(&out, &json, &folders, "CS", &|| true, &mut |_| {}).unwrap_err();
+        assert_eq!(err, crate::server::CANCELLED);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn a_preset_exports_once_at_a_time() {
+        let m = scratch("preset-twice");
+        let first = PresetExport::begin(&m, "Twice Preset").unwrap();
+        assert!(PresetExport::begin(&m, "Twice Preset").is_err());
+        assert!(PresetExport::begin(&scratch("preset-other"), "Twice Preset").is_ok());
+        drop(first);
+        assert!(PresetExport::begin(&m, "Twice Preset").is_ok());
+    }
+
+    #[test]
+    fn export_op_key_matches_the_frontend() {
+        assert_eq!(export_op_key("pack:CS"), "CS");
+        assert_eq!(export_op_key("My preset"), "preset:My preset");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_fails_on_an_unreadable_file_and_leaves_no_zip() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = scratch("export-unreadable");
+        let out = scratch("export-unreadable-out").join("cs.zip");
+        cs_pack(&m);
+        let locked = m.join("CS/3311/a.pak");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_ok() {
+            return; // running as root, permissions are not enforced
+        }
+        let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", None).unwrap();
+        let err = write_pack_zip(&out, &json, &folders, "CS", &|| false, &mut |_| {}).unwrap_err();
+        assert!(err.contains("a.pak"), "{}", err);
+        assert!(!out.exists());
     }
 
     #[test]
@@ -2805,7 +3399,7 @@ mod tests {
         let out = scratch("round-out").join("cs.zip");
         cs_pack(&m);
         let (json, folders) = export_plan(&m, &Default::default(), "pack:CS", Some("1.6".into())).unwrap();
-        write_pack_zip(&out, &json, &folders).unwrap();
+        write_pack_zip(&out, &json, &folders, "CS", &|| false, &mut |_| {}).unwrap();
 
         let m2 = scratch("round-mods2");
         let p2 = scratch("round-paks2");
@@ -3128,6 +3722,184 @@ mod tests {
     }
 
     #[test]
+    fn scan_reads_the_installed_file_and_invents_no_version() {
+        let m = scratch("scan-file");
+        put(&m, "183/metadata.json", br#"{"name": "Judge", "installed_file": {"file_id": 330, "name": "Australian Accent For Judge", "version": "1.0", "category": "MAIN", "file_name": "a.zip", "uploaded_timestamp": 1}}"#);
+        put(&m, "4296/a.pak", b"a");
+        let mods = scan_dir(&m);
+        let judge = mods.iter().find(|x| x.id == "183").unwrap();
+        let file = judge.installed_file.as_ref().unwrap();
+        assert_eq!((file.file_id, file.version.as_deref()), (330, Some("1.0")));
+        let bare = mods.iter().find(|x| x.id == "4296").unwrap();
+        assert!(bare.installed_file.is_none());
+        assert_eq!(bare.version, "");
+    }
+
+    #[test]
+    fn setting_a_file_by_hand_marks_the_pack_changed() {
+        use crate::packs::{read_manifest, write_manifest, PackManifest, Published};
+        let m = scratch("set-file");
+        put(&m, "CS/3063/metadata.json", br#"{"name": "Better Vests Remastered"}"#);
+        write_manifest(&m.join("CS"), &PackManifest {
+            pack_id: "CS".into(), name: "Casual Shitters".into(), mod_ids: vec!["3063".into()],
+            published: Some(Published { server: Some("https://packs.example".into()), dirty: false }),
+            ..Default::default() }).unwrap();
+        let atak = crate::api::NexusFile {
+            file_id: 7, name: "Better Vests Remastered ATAK".into(), version: Some("8".into()), category: Some("MAIN".into()),
+            file_name: "Better Vests Remastered ATAK-3063-8-1773755370.zip".into(), uploaded_timestamp: 1773755370,
+        };
+        record_mod_file(&m, "CS/3063", &atak).unwrap();
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["installed_file"]["file_id"], 7);
+        assert!(read_manifest(&m.join("CS")).unwrap().published.unwrap().dirty);
+    }
+
+    fn vests(m: &Path, version: &str) -> ModInfo {
+        scan_dir(m).into_iter().find(|x| x.id == "CS/3063").map(|mut x| { x.version = version.into(); x }).unwrap()
+    }
+
+    fn one_main(version: &str) -> Vec<crate::api::NexusFile> {
+        vec![crate::api::NexusFile {
+            file_id: 5, name: "Vests".into(), version: Some(version.into()), category: Some("MAIN".into()),
+            file_name: "Vests-3063-4-1.zip".into(), uploaded_timestamp: 1,
+        }]
+    }
+
+    fn own_pack(name: &str) -> PathBuf {
+        use crate::packs::{write_manifest, PackManifest, Published};
+        let m = scratch(name);
+        put(&m, "CS/3063/metadata.json", br#"{"name": "Vests", "version": "4", "mod_id": 3063}"#);
+        write_manifest(&m.join("CS"), &PackManifest {
+            pack_id: "CS".into(), name: "Casual Shitters".into(), mod_ids: vec!["3063".into()],
+            published: Some(Published { server: Some("https://packs.example".into()), dirty: false }),
+            ..Default::default() }).unwrap();
+        m
+    }
+
+    #[test]
+    fn the_only_main_file_is_recorded_on_its_own() {
+        let m = own_pack("auto-file");
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")), 1);
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["installed_file"]["file_id"], 5);
+        assert!(crate::packs::read_manifest(&m.join("CS")).unwrap().published.unwrap().dirty);
+    }
+
+    #[test]
+    fn no_file_is_recorded_for_an_older_install_or_a_busy_pack() {
+        let m = own_pack("auto-file-skip");
+        assert_eq!(auto_record_file(&m, &vests(&m, "3"), &one_main("4")), 0);
+        let _busy = OpGuard::begin(&m.join("CS"), OpKind::Download).unwrap();
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")), 0);
+        assert!(read_json(&m.join("CS/3063/metadata.json")).get("installed_file").is_none());
+    }
+
+    #[test]
+    fn an_addon_takes_the_main_file_when_the_mod_has_no_other_current_file() {
+        let m = own_pack("auto-addon");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], None);
+        record_mod_file(&m, "CS/3063", &one_main("4")[0]).unwrap();
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")), 1);
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["addons"]["np.pak"]["file"]["file_id"], 5);
+    }
+
+    #[test]
+    fn an_addon_is_left_unknown_when_it_could_be_an_optional_file() {
+        let m = own_pack("auto-addon-optional");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], None);
+        let mut files = one_main("4");
+        files.push(optional_file());
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &files), 1, "only the mod's own file");
+        assert!(read_json(&m.join("CS/3063/metadata.json"))["addons"]["np.pak"].get("file").is_none());
+    }
+
+    #[test]
+    fn an_addon_does_not_follow_a_main_file_the_mod_is_not_on() {
+        let m = own_pack("auto-addon-other");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], None);
+        let mut older = one_main("4")[0].clone();
+        older.file_id = 4;
+        record_mod_file(&m, "CS/3063", &older).unwrap();
+        assert_eq!(auto_record_file(&m, &vests(&m, "4"), &one_main("4")), 0);
+    }
+
+    fn optional_file() -> crate::api::NexusFile {
+        crate::api::NexusFile {
+            file_id: 11, name: "Vests No Patches".into(), version: Some("4".into()), category: Some("OPTIONAL".into()),
+            file_name: "Vests No Patches-3063-4-2.zip".into(), uploaded_timestamp: 2,
+        }
+    }
+
+    #[test]
+    fn setting_an_addon_file_keeps_its_state_and_marks_the_pack_changed() {
+        let m = own_pack("addon-file");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        edit_addon_entry(&m.join("CS/3063"), "np.pak", |e| { e.insert("enabled".into(), Value::Bool(true)); }).unwrap();
+        record_addon_file(&m, "CS/3063", "np.pak", &optional_file()).unwrap();
+        let addon = scan_dir(&m).into_iter().find(|x| x.id == "CS/3063").unwrap().addons.remove(0);
+        assert!(addon.enabled);
+        assert_eq!(addon.file.map(|f| f.file_id), Some(11));
+        assert!(crate::packs::read_manifest(&m.join("CS")).unwrap().published.unwrap().dirty);
+    }
+
+    #[test]
+    fn setting_a_file_for_a_missing_addon_is_refused() {
+        let m = own_pack("addon-file-missing");
+        assert!(record_addon_file(&m, "CS/3063", "gone.pak", &optional_file()).is_err());
+        assert!(record_addon_file(&m, "CS/3063", "../metadata.json", &optional_file()).is_err());
+    }
+
+    #[test]
+    fn re_adding_an_addon_replaces_its_file() {
+        let m = own_pack("addon-readd");
+        put(&m, "CS/3063/addons/np.pak", b"p");
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], Some(&optional_file()));
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["addons"]["np.pak"]["file"]["file_id"], 11);
+        record_added_addons(&m.join("CS/3063"), &["np.pak".to_string()], None);
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["addons"]["np.pak"], serde_json::json!({"enabled": false}));
+        assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["name"], "Vests");
+    }
+
+    #[test]
+    fn setting_a_file_is_refused_on_a_linked_pack() {
+        use crate::packs::{write_manifest, PackManifest, PackSource};
+        let m = scratch("set-file-linked");
+        put(&m, "CS/3063/metadata.json", b"{}");
+        write_manifest(&m.join("CS"), &PackManifest {
+            pack_id: "CS".into(), name: "Casual Shitters".into(), mod_ids: vec!["3063".into()],
+            source: Some(PackSource { kind: "server".into(), ..Default::default() }), ..Default::default() }).unwrap();
+        let file = crate::api::NexusFile {
+            file_id: 7, name: "x".into(), version: None, category: None, file_name: "x.zip".into(), uploaded_timestamp: 0,
+        };
+        assert!(record_mod_file(&m, "CS/3063", &file).is_err());
+        assert!(read_json(&m.join("CS/3063/metadata.json")).get("installed_file").is_none());
+    }
+
+    #[test]
+    fn update_check_keeps_the_installed_file() {
+        let file = serde_json::json!({"file_id": 9, "name": "Low", "version": "1.6", "category": "MAIN", "file_name": "Low-183-1-6-1.zip", "uploaded_timestamp": 1});
+        let existing = serde_json::json!({"version": "1.6", "installed_file": file});
+        let merged = merge_update_check(&existing, serde_json::json!({"name": "Speed", "version": "1.6"}), 183);
+        assert_eq!(merged["installed_file"], file);
+    }
+
+    #[test]
+    fn installing_records_or_clears_the_file() {
+        let dir = scratch("installed-file");
+        put(&dir, "metadata.json", br#"{"name": "Speed", "installed_file": {"file_id": 1}}"#);
+        let low = crate::api::NexusFile {
+            file_id: 9, name: "Low".into(), version: Some("1.6".into()), category: Some("MAIN".into()),
+            file_name: "Low-183-1-6-1.zip".into(), uploaded_timestamp: 1,
+        };
+        set_installed_file(&dir, Some(&low));
+        let meta = read_json(&dir.join("metadata.json"));
+        assert_eq!((meta["name"].as_str(), meta["installed_file"]["name"].as_str(), meta["installed_file"]["file_id"].as_u64()), (Some("Speed"), Some("Low"), Some(9)));
+        set_installed_file(&dir, None);
+        assert!(read_json(&dir.join("metadata.json")).get("installed_file").is_none());
+    }
+
+    #[test]
     fn update_check_keeps_the_installed_version() {
         let existing = serde_json::json!({"version": "1.2", "installed_version": "1.2", "enabled": true, "addons": {"a.pak": {"enabled": false}}});
         let fresh = serde_json::json!({"name": "Speed", "version": "1.5"});
@@ -3270,6 +4042,18 @@ mod tests {
         assert_eq!(tree(&m.join("CS")), before);
         assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["enabled"], Value::Bool(true));
         assert_eq!(pack_size(&m.join("CS/3063")), 3 + 3 + 30);
+    }
+
+    #[test]
+    fn duplicating_an_own_published_pack_makes_an_unpublished_copy() {
+        let m = own_pack("duplicate-own");
+        let copy = fork_pack_dir(&m, "CS", "Casual Copy").unwrap();
+        assert_eq!(copy.mod_ids, ["3063"]);
+        let saved = read_manifest(&m.join("Casual-Copy")).unwrap();
+        assert!(saved.source.is_none() && saved.published.is_none());
+        assert_eq!(read_json(&m.join("Casual-Copy/3063/metadata.json"))["name"], "Vests");
+        assert_eq!(crate::packs::read_changelog(&m.join("Casual-Copy")).base.map(|b| b.name).as_deref(), Some("Casual Shitters"));
+        assert!(read_manifest(&m.join("CS")).unwrap().published.is_some());
     }
 
     #[test]

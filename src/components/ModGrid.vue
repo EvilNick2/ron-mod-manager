@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { sectionMods, LOOSE_ID, type Section } from "../modSections";
+import { fileLabel, fileMissing, missingFileNote, needsSetup, placesNothing } from "../modFiles";
 import {
   applyPack, refreshMods as rescanMods, publishPack, copyInviteLink, progressLine, checkPackUpdates, updatePack,
-  updateStatusLine, isLinked, canPublish
+  updateStatusLine, isLinked, canPublish, allowProgramFiles
 } from "../packActions";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
@@ -165,14 +166,23 @@ function modsOfSection(section: Section) {
 }
 
 async function setSectionEnabled(section: Section, enable: boolean) {
+  const skipped: string[] = [];
   try {
     for (const mod of modsOfSection(section)) {
       if (mod.nexus_mod_id == null) continue;
+      if (enable && placesNothing(mod)) {
+        if (!mod.enabled) skipped.push(mod.name);
+        continue;
+      }
+      if (enable && !mod.enabled && !(await allowProgramFiles(mod))) continue;
       await invoke("toggle_mod", { modId: mod.id, enable });
     }
   } catch (e: any) {
     console.error("Section toggle failed:", e);
     await showAlert("Failed to update mods: " + e);
+  }
+  if (skipped.length) {
+    await showAlert(`Not turned on, their game files need setting up first: ${skipped.join(", ")}`);
   }
   try {
     await rescanMods();
@@ -324,6 +334,7 @@ function selectMod(mod: any) {
 async function toggleModRightClick(mod: any) {
   try {
     const newState = !mod.enabled;
+    if (newState && !(await allowProgramFiles(mod))) return;
     await invoke("toggle_mod", { modId: mod.id, enable: newState });
     mod.enabled = newState;
   } catch (e: any) {
@@ -391,6 +402,9 @@ async function refreshMods(checkForUpdates = true) {
     if (checkForUpdates) {
       await invoke("refresh_installed_mod_updates");
       await rescanMods();
+      invoke<number>("fill_unknown_mod_files")
+        .then((set) => (set > 0 ? rescanMods() : undefined))
+        .catch((e) => console.error("Failed to fill in mod files:", e));
     }
     if (store.currentMode === 'Online') {
       store.onlineMods = [];
@@ -489,24 +503,43 @@ async function refreshModsFromButton() {
             class="mod-card"
             :class="{
               'selected-mod': store.selectedMod?.id === mod.id,
-              'enabled-mod': mod.enabled
+              'enabled-mod': mod.enabled,
+              'file-missing': store.currentMode === 'Installed' && fileMissing(mod)
             }"
             @click="selectMod(mod)"
             @contextmenu.prevent="toggleModRightClick(mod)"
           >
-            <button
-              v-if="store.currentMode === 'Installed' && mod.update_available && !mod.pack"
-              class="update-available-banner"
-              @click.stop="startModUpdateFlow(mod)"
-              title="Open Nexus files page and import the updated archive"
-            >
-              Update Available
-            </button>
+            <div
+              v-if="store.currentMode === 'Installed' && fileMissing(mod)"
+              class="file-missing-corner"
+              :title="missingFileNote(mod)"
+            >!</div>
+            <div v-if="store.currentMode === 'Installed'" class="card-flags">
+              <span
+                v-if="needsSetup(mod)"
+                class="needs-setup-flag"
+                :title="`${mod.loose_count} game files with nowhere set to go. Set them up in the mod's details.`"
+              >Needs setup</span>
+              <span
+                v-if="mod.turned_off_by_game"
+                class="needs-setup-flag"
+                title="A game update or Steam file check replaced files this mod placed, so it was turned off. Turn it on again to place them back."
+              >Turned off by game update</span>
+              <button
+                v-if="mod.update_available && !mod.pack"
+                class="update-available-banner"
+                @click.stop="startModUpdateFlow(mod)"
+                title="Open Nexus files page and import the updated archive"
+              >
+                Update Available
+              </button>
+            </div>
 
             <img :src="mod.thumbnail_url || 'https://images.unsplash.com/photo-1595590424283-b8f17842773f?auto=format&fit=crop&q=80&w=400&h=400'" alt="Mod Cover" class="mod-image" loading="lazy" decoding="async" />
             <div class="mod-info">
               <div v-if="store.currentMode === 'Installed' && enabledInTitle(mod, section)" class="enabled-in">Enabled in {{ enabledInTitle(mod, section) }}</div>
               <h3>{{ mod.name }}</h3>
+              <div v-if="store.currentMode === 'Installed' && fileLabel(mod)" class="mod-file">{{ fileLabel(mod) }}</div>
             </div>
             <button v-if="!mod.is_online && !(mod.pack && isLinked(mod.pack.pack_id))" class="delete-mod" @click.stop="removeMod(mod)" title="Remove Mod Completely">
               <X :size="16" color="#ffffff" />
@@ -757,11 +790,50 @@ async function refreshModsFromButton() {
   contain-intrinsic-size: 240px 240px;
 }
 
-.update-available-banner {
+.card-flags {
   position: absolute;
   top: 0.6rem;
   left: 0.6rem;
   z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+/* A folded yellow corner, with the badges moved right of it */
+.file-missing-corner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 3;
+  width: 44px;
+  height: 44px;
+  background: linear-gradient(to bottom right, #facc15 50%, transparent 50%);
+  color: #1a1400;
+  font-size: 0.95rem;
+  font-weight: 900;
+  line-height: 1;
+  padding: 4px 0 0 7px;
+  box-sizing: border-box;
+}
+
+.mod-card.file-missing .card-flags {
+  left: 2.9rem;
+}
+
+.needs-setup-flag {
+  border: 1px solid rgba(250, 204, 21, 0.9);
+  background: rgba(66, 52, 4, 0.9);
+  color: #fde68a;
+  font-size: 0.75rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border-radius: 999px;
+  padding: 0.35rem 0.65rem;
+}
+
+.update-available-banner {
   border: 1px solid rgba(16, 185, 129, 0.9);
   background: rgba(9, 78, 59, 0.9);
   color: #a7f3d0;
@@ -851,6 +923,13 @@ async function refreshModsFromButton() {
   right: 0;
   padding: 1.5rem 1rem 1rem;
   background: linear-gradient(to top, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.6) 60%, transparent 100%);
+}
+
+.mod-file {
+  margin-top: 0.2rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  text-shadow: 0 1px 2px rgba(0,0,0,0.9);
 }
 
 .mod-info h4 {

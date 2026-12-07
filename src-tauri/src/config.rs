@@ -22,14 +22,19 @@ pub struct AppConfig {
     pub last_reported_play: Option<u64>,
 }
 
-pub fn get_config_path(app_handle: &AppHandle) -> Result<PathBuf, String> {
-    let mut config_dir = app_handle
+/// Debug builds (`tauri dev`) get their own folder so they never touch the installed app's config, mods or Paks links
+const APP_DIR: &str = if cfg!(debug_assertions) { "ron-mod-manager-dev" } else { "ron-mod-manager" };
+
+pub fn app_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app_handle
         .path()
         .config_dir()
         .map_err(|e| format!("Could not resolve app config directory: {}", e))?;
-    
-    config_dir.push("ron-mod-manager");
-    
+    Ok(dir.join(APP_DIR))
+}
+
+pub fn get_config_path(app_handle: &AppHandle) -> Result<PathBuf, String> {
+    let config_dir = app_dir(app_handle)?;
     if !config_dir.exists() {
         fs::create_dir_all(&config_dir).map_err(|e| format!("Failed to create config dir: {}", e))?;
     }
@@ -161,8 +166,7 @@ pub async fn pick_storage_folder() -> Result<Option<String>, String> {
 
 #[tauri::command]
 pub fn get_default_storage_path(app_handle: tauri::AppHandle) -> String {
-    if let Ok(mut config_dir) = app_handle.path().config_dir() {
-        config_dir.push("ron-mod-manager");
+    if let Ok(config_dir) = app_dir(&app_handle) {
         return config_dir.join("mods").to_string_lossy().to_string();
     }
     "".to_string()

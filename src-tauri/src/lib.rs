@@ -3,6 +3,7 @@ mod api;
 mod changelog;
 mod config;
 mod hashing;
+mod loose;
 mod manage;
 mod packs;
 mod publish;
@@ -33,6 +34,13 @@ pub fn run() {
             // Runs before the window loads, so before the first scan and before any op can stage
             // Listed now, removed off the main thread so a large leftover does not delay the window
             if let Ok(mods_dir) = vfs::get_mods_dir(app.handle()) {
+                let rolled_back = loose::recover(&mods_dir);
+                if rolled_back > 0 {
+                    eprintln!("[LOOSE] Rolled back {} game files of an enable that did not finish", rolled_back);
+                }
+                if let Ok(paks_dir) = vfs::get_paks_dir(app.handle()) {
+                    loose::turn_off_changed(&mods_dir, &paks_dir);
+                }
                 let leftovers = vfs::leftover_staging(&mods_dir);
                 if !leftovers.is_empty() {
                     std::thread::spawn(move || vfs::remove_staging(&leftovers));
@@ -79,6 +87,7 @@ pub fn run() {
             manage::remove_server_user,
             publish::publish_pack_cmd,
             publish::list_dirty_packs,
+            publish::close_blocked_now,
             publish::force_close,
             subscribe::inspect_pack_link,
             subscribe::add_pack_from_link,
@@ -100,10 +109,20 @@ pub fn run() {
             api::fetch_trending_mods,
             api::fetch_latest_mods,
             api::search_nexus_mods,
-            api::download_online_mod,
             vfs::scan_local_mods,
             vfs::refresh_installed_mod_updates,
             vfs::install_mod_archive,
+            vfs::set_mod_file,
+            vfs::fill_unknown_mod_files,
+            vfs::set_addon_file,
+            loose::deploy_setup,
+            loose::set_deploy_rules,
+            loose::program_files_to_allow,
+            loose::allow_program_files,
+            loose::pick_game_subfolder,
+            loose::game_file_backups,
+            loose::restore_all_game_files,
+            api::list_mod_files,
             vfs::toggle_mod,
             vfs::pick_mod_archive,
             vfs::delete_mod,
@@ -115,6 +134,7 @@ pub fn run() {
             vfs::fork_pack,
             vfs::create_pack,
             vfs::get_pack_size,
+            vfs::pick_export_path,
             vfs::export_preset,
             vfs::pick_preset_archive,
             vfs::inspect_preset_archive,
@@ -126,7 +146,8 @@ pub fn run() {
             updater::check_for_app_update,
             updater::install_app_update,
             usage::report_pack_use_on_open,
-            usage::set_report_pack_use
+            usage::set_report_pack_use,
+            usage::pack_use_blocked
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
