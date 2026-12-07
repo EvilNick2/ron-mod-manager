@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { sectionMods, LOOSE_ID, type Section } from "../modSections";
-import { fileLabel, fileMissing, missingFileNote } from "../modFiles";
+import { fileLabel, fileMissing, missingFileNote, needsSetup, placesNothing } from "../modFiles";
 import {
   applyPack, refreshMods as rescanMods, publishPack, copyInviteLink, progressLine, checkPackUpdates, updatePack,
   updateStatusLine, isLinked, canPublish
@@ -166,14 +166,22 @@ function modsOfSection(section: Section) {
 }
 
 async function setSectionEnabled(section: Section, enable: boolean) {
+  const skipped: string[] = [];
   try {
     for (const mod of modsOfSection(section)) {
       if (mod.nexus_mod_id == null) continue;
+      if (enable && placesNothing(mod)) {
+        if (!mod.enabled) skipped.push(mod.name);
+        continue;
+      }
       await invoke("toggle_mod", { modId: mod.id, enable });
     }
   } catch (e: any) {
     console.error("Section toggle failed:", e);
     await showAlert("Failed to update mods: " + e);
+  }
+  if (skipped.length) {
+    await showAlert(`Not turned on, their game files need setting up first: ${skipped.join(", ")}`);
   }
   try {
     await rescanMods();
@@ -505,6 +513,11 @@ async function refreshModsFromButton() {
               :title="missingFileNote(mod)"
             >!</div>
             <div v-if="store.currentMode === 'Installed'" class="card-flags">
+              <span
+                v-if="needsSetup(mod)"
+                class="needs-setup-flag"
+                :title="`${mod.loose_count} game files with nowhere set to go. Set them up in the mod's details.`"
+              >Needs setup</span>
               <button
                 v-if="mod.update_available && !mod.pack"
                 class="update-available-banner"
@@ -799,6 +812,18 @@ async function refreshModsFromButton() {
 
 .mod-card.file-missing .card-flags {
   left: 2.9rem;
+}
+
+.needs-setup-flag {
+  border: 1px solid rgba(250, 204, 21, 0.9);
+  background: rgba(66, 52, 4, 0.9);
+  color: #fde68a;
+  font-size: 0.75rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border-radius: 999px;
+  padding: 0.35rem 0.65rem;
 }
 
 .update-available-banner {

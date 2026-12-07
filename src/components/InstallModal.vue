@@ -245,6 +245,10 @@ async function browseForArchive() {
       </div>
       <p v-else-if="fileSetTo" class="file-hint">File set to {{ fileSetTo }}.</p>
 
+      <p v-if="postInstallMod && !postInstallMod.pak_count && !postInstallMod.loose_count" class="file-hint">
+        This archive had no .pak files and no game files, so turning the mod on does nothing. Check it is the right download.
+      </p>
+
       <div v-if="needsRules" class="input-group">
         <label>Game files</label>
         <p class="file-hint" style="margin: 0 0 0.6rem;">

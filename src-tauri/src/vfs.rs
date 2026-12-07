@@ -38,6 +38,9 @@ pub struct ModInfo {
     pub loose_count: usize,
     #[serde(default)]
     pub deploy: Vec<crate::loose::DeployRule>,
+    /// Paks, with their ucas and utoc, that go into Paks
+    #[serde(default)]
+    pub pak_count: usize,
 }
 
 const STAGING_PREFIXES: [&str; 3] = [".import-", ".fork-", ".deleting-"];
@@ -110,6 +113,7 @@ fn read_mod(dir: &Path, key: String, pack: Option<PackRef>) -> ModInfo {
         installed_file: None,
         loose_count: crate::loose::loose_files(dir).len(),
         deploy: Vec::new(),
+        pak_count: collect_deployables(dir).len(),
     };
 
     if let Ok(content) = fs::read_to_string(&metadata_path) {
@@ -828,6 +832,25 @@ pub(crate) fn enable_key(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<
     Ok(())
 }
 
+/// Turning on a mod that would place nothing is refused with the reason, instead of looking done
+fn check_enable(mods_dir: &Path, paks_dir: &Path, key: &str) -> Result<(), String> {
+    let mod_dir = resolve_key(mods_dir, key)?;
+    if !planned_links(&mod_dir, paks_dir, key).is_empty() {
+        return Ok(());
+    }
+    let loose = crate::loose::loose_files(&mod_dir).len();
+    if loose == 0 {
+        return Err("This mod has no .pak files and no game files, so there is nothing to turn on".to_string());
+    }
+    if crate::loose::mod_rules(&mod_dir).is_empty() {
+        return Err(format!(
+            "This mod has no .pak files, and its {} game files are not set up yet. Open the mod's details and press Set up game files.",
+            loose
+        ));
+    }
+    Ok(())
+}
+
 fn shallowest_per_name(files: Vec<PathBuf>, base: &Path) -> Vec<PathBuf> {
     let mut best: std::collections::BTreeMap<std::ffi::OsString, (usize, PathBuf)> = Default::default();
     for path in files {
@@ -924,6 +947,7 @@ pub async fn toggle_mod(app_handle: tauri::AppHandle, mod_id: String, enable: bo
     let paks_dir = get_paks_dir(&app_handle)?;
     let mods_dir = get_mods_dir(&app_handle)?;
     if enable {
+        check_enable(&mods_dir, &paks_dir, &mod_id)?;
         enable_key(&mods_dir, &paks_dir, &mod_id)
     } else {
         disable_key(&mods_dir, &paks_dir, &mod_id)
@@ -2574,6 +2598,21 @@ mod tests {
         replace_from_archive(&mods, None, "5543", &mods.join("5543"), &pak, false, &mut |_, _| {}).unwrap();
         assert_eq!(fs::read(mods.join("5543/solo.pak")).unwrap(), b"pak");
         assert!(leftover_staging(&mods).is_empty());
+    }
+
+    #[test]
+    fn enabling_a_mod_that_places_nothing_is_refused() {
+        let root = scratch("check-enable");
+        let (mods, paks) = (root.join("mods"), root.join("paks"));
+        put(&mods.join("1"), "readme.txt", b"x");
+        assert!(check_enable(&mods, &paks, "1").unwrap_err().contains("nothing to turn on"));
+        put(&mods.join("2"), "VO/a.ogg", b"x");
+        assert!(check_enable(&mods, &paks, "2").unwrap_err().contains("not set up"));
+        fs::write(mods.join("2/metadata.json"), r#"{"deploy": [{"from": "VO", "to": "ReadyOrNot/Content/VO_MOD"}]}"#).unwrap();
+        assert!(check_enable(&mods, &paks, "2").is_ok());
+        put(&mods.join("3"), "a.pak", b"x");
+        put(&mods.join("3"), "VO/a.ogg", b"x");
+        assert!(check_enable(&mods, &paks, "3").is_ok(), "the paks still go in");
     }
 
     #[test]

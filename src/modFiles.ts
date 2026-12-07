@@ -102,3 +102,13 @@ export function categoryNote(file: NexusFile): string {
 export function copyLabel(mod: { name: string; version?: string; installed_file?: NexusFile | null }): string {
   return fileLabel(mod) || mod.version || "the current copy";
 }
+
+// Loose game files with no rules, so they never reach the game
+export function needsSetup(mod: any): boolean {
+  return !!mod?.loose_count && !mod?.deploy?.length;
+}
+
+// Turning it on would place nothing, so toggle_mod refuses it
+export function placesNothing(mod: any): boolean {
+  return !mod?.pak_count && !mod?.addons?.length && (needsSetup(mod) || !mod?.loose_count);
+}
