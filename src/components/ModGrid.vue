@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { store } from "../store";
 import { sectionMods, LOOSE_ID, type Section } from "../modSections";
-import { fileLabel } from "../modFiles";
+import { fileLabel, fileMissing } from "../modFiles";
 import {
   applyPack, refreshMods as rescanMods, publishPack, copyInviteLink, progressLine, checkPackUpdates, updatePack,
   updateStatusLine, isLinked, canPublish
@@ -493,19 +493,27 @@ async function refreshModsFromButton() {
             class="mod-card"
             :class="{
               'selected-mod': store.selectedMod?.id === mod.id,
-              'enabled-mod': mod.enabled
+              'enabled-mod': mod.enabled,
+              'file-missing': store.currentMode === 'Installed' && fileMissing(mod)
             }"
             @click="selectMod(mod)"
             @contextmenu.prevent="toggleModRightClick(mod)"
           >
-            <button
-              v-if="store.currentMode === 'Installed' && mod.update_available && !mod.pack"
-              class="update-available-banner"
-              @click.stop="startModUpdateFlow(mod)"
-              title="Open Nexus files page and import the updated archive"
-            >
-              Update Available
-            </button>
+            <div
+              v-if="store.currentMode === 'Installed' && fileMissing(mod)"
+              class="file-missing-corner"
+              title="Installed file unknown. Select the mod and use Set file."
+            >!</div>
+            <div v-if="store.currentMode === 'Installed'" class="card-flags">
+              <button
+                v-if="mod.update_available && !mod.pack"
+                class="update-available-banner"
+                @click.stop="startModUpdateFlow(mod)"
+                title="Open Nexus files page and import the updated archive"
+              >
+                Update Available
+              </button>
+            </div>
 
             <img :src="mod.thumbnail_url || 'https://images.unsplash.com/photo-1595590424283-b8f17842773f?auto=format&fit=crop&q=80&w=400&h=400'" alt="Mod Cover" class="mod-image" loading="lazy" decoding="async" />
             <div class="mod-info">
@@ -762,11 +770,38 @@ async function refreshModsFromButton() {
   contain-intrinsic-size: 240px 240px;
 }
 
-.update-available-banner {
+.card-flags {
   position: absolute;
   top: 0.6rem;
   left: 0.6rem;
   z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+/* A folded yellow corner, with the badges moved right of it */
+.file-missing-corner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 3;
+  width: 44px;
+  height: 44px;
+  background: linear-gradient(to bottom right, #facc15 50%, transparent 50%);
+  color: #1a1400;
+  font-size: 0.95rem;
+  font-weight: 900;
+  line-height: 1;
+  padding: 4px 0 0 7px;
+  box-sizing: border-box;
+}
+
+.mod-card.file-missing .card-flags {
+  left: 2.9rem;
+}
+
+.update-available-banner {
   border: 1px solid rgba(16, 185, 129, 0.9);
   background: rgba(9, 78, 59, 0.9);
   color: #a7f3d0;

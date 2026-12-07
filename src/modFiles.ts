@@ -26,6 +26,11 @@ export function fileLabel(mod: { name: string; installed_file?: NexusFile | null
   return [variant === file.name && variant === mod.name ? "" : variant, version].filter(Boolean).join(" ");
 }
 
+// An installed Nexus mod whose file was never recorded, so it can still be set
+export function fileMissing(mod: { is_online?: boolean; nexus_mod_id?: number | null; installed_file?: NexusFile | null }): boolean {
+  return !mod.is_online && !!mod.nexus_mod_id && !mod.installed_file;
+}
+
 // "old version" for OLD_VERSION, nothing for MAIN since that is what most files are
 export function categoryNote(file: NexusFile): string {
   if (!file.category || file.category === "MAIN") return "";
