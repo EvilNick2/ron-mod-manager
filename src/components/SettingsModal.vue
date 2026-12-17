@@ -15,6 +15,63 @@ const packUseBlocked = ref(false);
 const backups = ref<{ files: number; bytes: number } | null>(null);
 const restoring = ref(false);
 
+// Matches steam::LaunchStatus
+interface LaunchStatus {
+  error: string | null;
+  account: number | null;
+  options: string;
+  enabled: boolean;
+  stale_path: boolean;
+  other_account: number | null;
+  steam_running: boolean;
+}
+const launchStatus = ref<LaunchStatus | null>(null);
+const launchBusy = ref(false);
+
+async function loadLaunchStatus() {
+  try {
+    launchStatus.value = await invoke("steam_launch_status");
+  } catch (e) {
+    console.error("Failed to read the Steam launch options:", e);
+  }
+}
+
+// Matches steam::STEAM_RUNNING
+const STEAM_RUNNING = "Steam is running";
+
+async function setLaunchCheck(on: boolean) {
+  const status = launchStatus.value;
+  if (!status || status.error || (status.enabled === on && !status.stale_path)) return;
+  launchBusy.value = true;
+  try {
+    try {
+      launchStatus.value = await invoke("set_launch_check", { on });
+    } catch (e) {
+      if (String(e) !== STEAM_RUNNING) throw e;
+      const ok = await showConfirm(
+        `Steam saves its settings when it exits, so it has to be closed while the manager changes Ready or Not's launch options. Steam starts again afterwards, and your own options are kept.\n\nNow: ${status.options || "(none)"}`,
+        { title: "Restart Steam?", confirmLabel: "Restart Steam and continue" },
+      );
+      if (!ok) return;
+      const closed: boolean = await invoke("close_steam");
+      if (!closed) {
+        await showAlert("Steam did not close. Exit it from its menu, then try again.");
+        return;
+      }
+      try {
+        launchStatus.value = await invoke("set_launch_check", { on });
+      } finally {
+        await invoke("start_steam").catch((e) => console.error("Failed to start Steam:", e));
+      }
+    }
+  } catch (e) {
+    await showAlert("Could not change the launch options: " + e);
+  } finally {
+    launchBusy.value = false;
+    if (!launchStatus.value || launchStatus.value === status) await loadLaunchStatus();
+  }
+}
+
 async function loadBackups() {
   try {
     backups.value = await invoke("game_file_backups");
@@ -51,6 +108,7 @@ async function restoreAllGameFiles() {
 onMounted(async () => {
   loadServers();
   loadBackups();
+  loadLaunchStatus();
   try {
     store.defaultModStoragePath = await invoke("get_default_storage_path");
     
@@ -282,6 +340,28 @@ async function toggleReportPackUse(state: boolean) {
             </div>
 
             <div class="field-group">
+              <label>Check for Pack Updates When the Game Starts <Info :size="14" class="info-icon" /></label>
+              <p class="field-desc">
+                Starting Ready or Not from Steam opens the manager first, which offers to update the applied pack before the game loads.
+                This changes the game's launch options in Steam and keeps your own. Turn it off before uninstalling the manager, or Steam cannot start the game.
+              </p>
+              <div class="settings-tabs" style="margin-bottom: 0;">
+                <button class="tab-btn" :class="{ active: launchStatus?.enabled }" :disabled="launchBusy || !launchStatus || !!launchStatus.error" @click="setLaunchCheck(true)">Check on start</button>
+                <button class="tab-btn" :class="{ active: launchStatus && !launchStatus.enabled }" :disabled="launchBusy || !launchStatus || !!launchStatus.error" @click="setLaunchCheck(false)">Don't check</button>
+              </div>
+              <p v-if="launchBusy" class="field-desc launch-status">Changing Steam's launch options...</p>
+              <p v-else-if="launchStatus?.error" class="field-desc launch-status is-error">{{ launchStatus.error }}</p>
+              <p v-else-if="launchStatus?.stale_path" class="field-desc launch-status is-warn">
+                The manager moved since this was set.
+                <button class="link-btn" @click="setLaunchCheck(true)">Fix the path</button>
+              </p>
+              <p v-else-if="launchStatus?.enabled" class="field-desc launch-status is-ok">On for Steam account {{ launchStatus.account }}</p>
+              <p v-else-if="launchStatus?.other_account" class="field-desc launch-status is-warn">
+                Set for Steam account {{ launchStatus.other_account }}, but the game belongs to {{ launchStatus.account }}.
+                <button class="link-btn" @click="setLaunchCheck(true)">Apply to this account</button>
+              </p>
+            </div>
+            <div class="field-group">
               <label>Game Files <Info :size="14" class="info-icon" /></label>
               <p class="field-desc">
                 Some mods place files in the game folder and back up any game file they replace.
@@ -481,6 +561,33 @@ async function toggleReportPackUse(state: boolean) {
 .secondary-action-btn:hover {
   background: var(--bg-card);
   border-color: var(--text-muted);
+}
+
+.launch-status {
+  margin: 0.6rem 0 0;
+  font-weight: 600;
+}
+
+.launch-status.is-ok {
+  color: #22c55e;
+}
+
+.launch-status.is-warn {
+  color: #facc15;
+}
+
+.launch-status.is-error {
+  color: #fb7185;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #3b82f6;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
 }
 
 .path-picker-row {
