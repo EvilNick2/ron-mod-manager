@@ -1447,6 +1447,11 @@ fn fork_pack_dir(mods_dir: &Path, pack_id: &str, new_name: &str) -> Result<PackM
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
+            upstream: Some(crate::packs::Upstream {
+                pack_id: source.pack_id.clone(),
+                source: source.source.clone(),
+                version: source.version.clone(),
+            }),
             ..Default::default()
         };
         write_manifest(&staged, &manifest)?;
@@ -4038,6 +4043,10 @@ mod tests {
         let saved = read_manifest(&m.join("My-Fork")).unwrap();
         assert!(saved.source.is_none() && saved.installed_hashes.is_empty() && saved.published.is_none());
         assert!(saved.local_hashes.is_empty());
+        let upstream = saved.upstream.unwrap();
+        assert_eq!((upstream.pack_id.as_str(), upstream.version.as_deref()), ("CS", Some("1.2")));
+        assert_eq!(upstream.source, Some(PackSource { kind: "drive".into(), folder_id: Some("f".into()), ..Default::default() }));
+        assert_eq!(fork.upstream, read_manifest(&m.join("My-Fork")).unwrap().upstream);
         crate::packs::ensure_pack_editable(&m, "My-Fork").unwrap();
         assert_eq!(tree(&m.join("CS")), before);
         assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["enabled"], Value::Bool(true));
@@ -4051,6 +4060,8 @@ mod tests {
         assert_eq!(copy.mod_ids, ["3063"]);
         let saved = read_manifest(&m.join("Casual-Copy")).unwrap();
         assert!(saved.source.is_none() && saved.published.is_none());
+        let upstream = saved.upstream.unwrap();
+        assert_eq!((upstream.pack_id.as_str(), upstream.source), ("CS", None));
         assert_eq!(read_json(&m.join("Casual-Copy/3063/metadata.json"))["name"], "Vests");
         assert_eq!(crate::packs::read_changelog(&m.join("Casual-Copy")).base.map(|b| b.name).as_deref(), Some("Casual Shitters"));
         assert!(read_manifest(&m.join("CS")).unwrap().published.is_some());

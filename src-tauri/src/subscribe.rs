@@ -561,6 +561,7 @@ fn write_staged_manifest(manifest: &RemoteManifest, tie: Tie, mod_ids: Vec<Strin
             installed_hashes: packs::installed_from(manifest),
             published,
             local_hashes: BTreeMap::new(),
+            upstream: None,
         },
     )
 }
