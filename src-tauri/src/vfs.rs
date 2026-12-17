@@ -1295,7 +1295,12 @@ pub fn pack_size(pack_dir: &Path) -> u64 {
         .sum()
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+// Files the app writes over in place, which must never be shared with another pack
+const REWRITTEN_IN_PLACE: [&str; 2] = ["metadata.json", "thumbnail.jpg"];
+
+// Copies a folder, hard linking each file where it can, so forks and syncs share the paks on disk.
+// A shared file is only ever replaced, never written to, so a change in one pack cannot reach the other.
+pub(crate) fn link_tree(from: &Path, to: &Path) -> Result<(), String> {
     for entry in walkdir::WalkDir::new(from).follow_links(false) {
         let entry = entry.map_err(|e| format!("Failed to read {}: {}", from.display(), e))?;
         let rel = entry.path().strip_prefix(from).map_err(|e| e.to_string())?;
@@ -1303,30 +1308,59 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
         if entry.file_type().is_dir() {
             fs::create_dir_all(&dest).map_err(|e| format!("Failed to create {}: {}", dest.display(), e))?;
         } else if entry.file_type().is_file() {
+            if !REWRITTEN_IN_PLACE.contains(&entry.file_name().to_string_lossy().as_ref()) && fs::hard_link(entry.path(), &dest).is_ok() {
+                continue;
+            }
             fs::copy(entry.path(), &dest).map_err(|e| format!("Failed to copy {}: {}", entry.path().display(), e))?;
         }
     }
     Ok(())
 }
 
+/// A mod's state as a fork's base and a fork sync compare it. A recorded install hash is used when given,
+/// otherwise the folder is hashed with the pack's hash cache and the entries still valid go into fresh.
+pub(crate) fn mod_state(
+    dir: &Path,
+    id: &str,
+    record: Option<&crate::packs::InstalledMod>,
+    cache: &BTreeMap<String, crate::packs::CachedHash>,
+    fresh: &mut BTreeMap<String, crate::packs::CachedHash>,
+) -> Result<crate::packs::ModState, String> {
+    let meta = read_meta(dir);
+    let name = meta.as_ref().and_then(|m| m.get("name")).and_then(|n| n.as_str()).unwrap_or(id).to_string();
+    let hash = match record {
+        Some(record) => record.hash.clone(),
+        None => {
+            let files = crate::hashing::hash_mod_files_cached(dir, id, cache, fresh, &mut |_| {})?;
+            crate::hashing::dir_mod_hash(dir, &files)
+        }
+    };
+    Ok(crate::packs::ModState { name, version: meta_version(meta.as_ref()), hash, nexus_mod_id: id.parse().ok() })
+}
+
+/// mod_state for every mod of a pack, keyed by mod id. Install records are used only when trust_records is set.
+pub(crate) fn pack_mod_states(
+    pack_dir: &Path,
+    manifest: &PackManifest,
+    trust_records: bool,
+    fresh: &mut BTreeMap<String, crate::packs::CachedHash>,
+) -> Result<BTreeMap<String, crate::packs::ModState>, String> {
+    // Records go stale once your own pack is edited after a publish, so its files are hashed then
+    let records_fresh = manifest.source.is_some() || manifest.published.as_ref().is_some_and(|p| !p.dirty);
+    let mut out = BTreeMap::new();
+    for id in &manifest.mod_ids {
+        let record = manifest.installed_hashes.get(id).filter(|_| trust_records && records_fresh);
+        out.insert(id.clone(), mod_state(&pack_dir.join(id), id, record, &manifest.local_hashes, fresh)?);
+    }
+    Ok(out)
+}
+
 // Keeps the source's history and records its mods so the fork's first publish can diff against them.
 // A fork without a changelog still works, so failures here are only logged.
 fn write_fork_changelog(pack_dir: &Path, source: &PackManifest, staged: &Path) {
     let build = || -> Result<crate::packs::Changelog, String> {
-        let mut base = crate::packs::BaseSnapshot { name: source.name.clone(), version: source.version.clone(), ..Default::default() };
-        for id in &source.mod_ids {
-            let dir = pack_dir.join(id);
-            let meta = read_meta(&dir);
-            let name = meta.as_ref().and_then(|m| m.get("name")).and_then(|n| n.as_str()).unwrap_or(id).to_string();
-            let hash = match source.installed_hashes.get(id) {
-                Some(record) => record.hash.clone(),
-                None => {
-                    let files = crate::hashing::hash_mod_files_cached(&dir, id, &source.local_hashes, &mut BTreeMap::new(), &mut |_| {})?;
-                    crate::hashing::dir_mod_hash(&dir, &files)
-                }
-            };
-            base.mods.insert(id.clone(), crate::packs::ModState { name, version: meta_version(meta.as_ref()), hash, nexus_mod_id: id.parse().ok() });
-        }
+        let mods = pack_mod_states(pack_dir, source, true, &mut BTreeMap::new())?;
+        let base = crate::packs::BaseSnapshot { name: source.name.clone(), version: source.version.clone(), mods };
         let mut log = crate::packs::read_changelog(pack_dir);
         log.base = Some(base);
         Ok(log)
@@ -1417,7 +1451,7 @@ pub async fn create_pack(app_handle: tauri::AppHandle, name: String, keys: Vec<S
 }
 
 // Copies the pack into a staging folder and renames it into place, so a failure leaves nothing behind.
-fn fork_pack_dir(mods_dir: &Path, pack_id: &str, new_name: &str) -> Result<PackManifest, String> {
+pub(crate) fn fork_pack_dir(mods_dir: &Path, pack_id: &str, new_name: &str) -> Result<PackManifest, String> {
     let pack_dir = mods_dir.join(pack_id);
     let source = match read_manifest(&pack_dir) {
         Some(m) if parse_key(&format!("{}/1", pack_id)).is_ok() => m,
@@ -1435,7 +1469,7 @@ fn fork_pack_dir(mods_dir: &Path, pack_id: &str, new_name: &str) -> Result<PackM
         let staged = staging.join(&new_id);
         fs::create_dir_all(&staged).map_err(|e| format!("Failed to create staging folder: {}", e))?;
         for dir_name in child_dirs(&pack_dir)? {
-            copy_tree(&pack_dir.join(&dir_name), &staged.join(&dir_name))?;
+            link_tree(&pack_dir.join(&dir_name), &staged.join(&dir_name))?;
             clear_enabled_flag(&staged.join(&dir_name))?;
         }
         let manifest = PackManifest {
@@ -2280,6 +2314,8 @@ pub async fn install_addon(app_handle: tauri::AppHandle, mod_id: String, archive
             let ext = std::path::Path::new(&fname).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
             if is_deployable(Path::new(&fname)) {
                 let outpath = addons_dir.join(&fname);
+                // The old file may be hard linked into another pack, so it is unlinked rather than written over
+                let _ = std::fs::remove_file(&outpath);
                 let mut outfile = std::fs::File::create(&outpath).map_err(|e| format!("Failed to create addon file: {}", e))?;
                 std::io::copy(&mut file, &mut outfile).map_err(|e| format!("Failed to extract addon: {}", e))?;
                 if ext == "pak" {
@@ -4010,6 +4046,23 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn fork_shares_paks_but_not_files_written_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let m = scratch("fork-links");
+        put(&m, "CS/3063/a.pak", b"aaa");
+        put(&m, "CS/3063/thumbnail.jpg", b"jpg");
+        put(&m, "CS/3063/metadata.json", br#"{"enabled": true}"#);
+        crate::packs::write_manifest(&m.join("CS"), &crate::packs::PackManifest {
+            pack_id: "CS".into(), name: "CS".into(), mod_ids: vec!["3063".into()], ..Default::default() }).unwrap();
+        fork_pack_dir(&m, "CS", "Fork").unwrap();
+        let ino = |rel: &str| fs::metadata(m.join(rel)).unwrap().ino();
+        assert_eq!(ino("CS/3063/a.pak"), ino("Fork/3063/a.pak"));
+        assert_ne!(ino("CS/3063/thumbnail.jpg"), ino("Fork/3063/thumbnail.jpg"));
+        assert_ne!(ino("CS/3063/metadata.json"), ino("Fork/3063/metadata.json"));
+    }
+
+    #[test]
     fn fork_copies_and_unlocks() {
         use crate::packs::{write_manifest, PackManifest, PackSource};
         let m = scratch("fork-ok");
@@ -4068,6 +4121,21 @@ mod tests {
     }
 
     #[test]
+    fn states_hash_the_files_of_a_pack_edited_since_its_publish() {
+        use crate::packs::{InstalledMod, PackManifest, Published};
+        let m = scratch("stale-records");
+        put(&m, "CS/3063/a.pak", b"replaced");
+        let recorded = || [("3063".to_string(), InstalledMod { hash: "recorded".into(), files: Default::default() })].into();
+        let state = |dirty: bool| {
+            let man = PackManifest { mod_ids: vec!["3063".into()], installed_hashes: recorded(),
+                published: Some(Published { server: Some("https://packs.example".into()), dirty }), ..Default::default() };
+            pack_mod_states(&m.join("CS"), &man, true, &mut BTreeMap::new()).unwrap()["3063"].hash.clone()
+        };
+        assert_eq!(state(false), "recorded");
+        assert_ne!(state(true), "recorded");
+    }
+
+    #[test]
     fn fork_writes_base_and_keeps_history() {
         use crate::packs::{read_changelog, write_changelog, write_manifest, BaseSnapshot, Changelog, InstalledMod, ModState, PackManifest};
         use crate::server::VersionEntry;
@@ -4081,6 +4149,7 @@ mod tests {
             pack_id: "CS".into(), name: "Casual".into(), version: Some("1.2".into()),
             mod_ids: vec!["3063".into(), "4296".into()],
             installed_hashes: [("3063".to_string(), InstalledMod { hash: "recorded".into(), files: Default::default() })].into(),
+            published: Some(crate::packs::Published { server: Some("https://packs.example".into()), dirty: false }),
             ..Default::default() }).unwrap();
         let history = vec![VersionEntry { version: "1.2".into(), published_at: 9, notes: "Older notes".into(), publisher: None }];
         write_changelog(&pack, &Changelog { entries: history.clone(), base: Some(BaseSnapshot { name: "Origin".into(), ..Default::default() }) }).unwrap();

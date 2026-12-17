@@ -248,7 +248,7 @@ fn local_states(local: &[LocalMod]) -> BTreeMap<String, ModState> {
         .collect()
 }
 
-fn remote_states(manifest: &RemoteManifest) -> BTreeMap<String, ModState> {
+pub(crate) fn remote_states(manifest: &RemoteManifest) -> BTreeMap<String, ModState> {
     manifest
         .mods
         .iter()
@@ -599,7 +599,10 @@ fn run_publish(
     mark_published(pack_dir, &base, &ready)?;
     let mut log = packs::read_changelog(pack_dir);
     log.entries.insert(0, VersionEntry { version: version.to_string(), published_at, notes, publisher: None });
-    log.base = None;
+    // A fork keeps its base, which its next sync compares against
+    if manifest.upstream.is_none() {
+        log.base = None;
+    }
     if let Err(e) = packs::write_changelog(pack_dir, &log) {
         eprintln!("[PUBLISH] Could not save the changelog for {}: {}", pack_id, e);
     }
@@ -1287,6 +1290,18 @@ mod tests {
         let log = packs::read_changelog(&pack_dir);
         assert_eq!(log.entries.len(), 4);
         assert_eq!(log.entries[0].notes, "### Updated\n- Better Vests 1.2 to 1.3");
+    }
+
+    #[test]
+    fn publish_keeps_the_base_of_a_fork_with_a_source() {
+        let pack_dir = pack_fixture("fork-base", &base_mods());
+        let log = fork_changelog(&pack_dir);
+        packs::write_changelog(&pack_dir, &log).unwrap();
+        let mut man = packs::read_manifest(&pack_dir).unwrap();
+        man.upstream = Some(packs::Upstream { pack_id: "Origin".into(), ..Default::default() });
+        packs::write_manifest(&pack_dir, &man).unwrap();
+        publish(&World::new(), &pack_dir, "2.1.0").unwrap();
+        assert_eq!(packs::read_changelog(&pack_dir).base, log.base);
     }
 
     #[test]
