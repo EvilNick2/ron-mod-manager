@@ -3,7 +3,7 @@ import { onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { store, type PackProgress, type CloseBlocked } from "./store";
-import { loadServers, checkPackUpdates, hasVisibleOps } from "./packActions";
+import { loadServers, checkPackUpdates, hasVisibleOps, refreshMods } from "./packActions";
 
 import Sidebar from "./components/Sidebar.vue";
 import ModGrid from "./components/ModGrid.vue";
@@ -19,7 +19,6 @@ import ServerAdminModal from "./components/ServerAdminModal.vue";
 import PackChangelogModal from "./components/PackChangelogModal.vue";
 
 const isDragging = ref(false);
-
 onMounted(async () => {
   // A late event for an operation that already settled must not bring its line back
   listen<PackProgress>("pack-progress", (e) => {
@@ -27,6 +26,11 @@ onMounted(async () => {
   });
   listen<CloseBlocked>("close-blocked", (e) => {
     store.closeBlocked = e.payload;
+  });
+  // A launch prompt window updated or synced a pack
+  listen("launch-changed", () => {
+    refreshMods();
+    checkPackUpdates();
   });
 
   try {
@@ -158,73 +162,6 @@ onMounted(async () => {
 </template>
 
 <style>
-:root {
-  --bg-darker: #050508;
-  --bg-dark: #0e0f14;
-  --bg-card: #16181f;
-  --bg-hover: #20232d;
-  
-  --accent-primary: #e61d36;
-  --accent-hover: #ff2a46;
-  
-  --text-main: #ffffff;
-  --text-muted: #a1a1aa;
-  --text-dark: #ffffff;
-  
-  --border-light: #272a33;
-  --border-dark: #101217;
-
-  color-scheme: dark;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-}
-
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-
-::-webkit-scrollbar-track {
-  background: var(--bg-darker);
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--bg-hover);
-  border-radius: 5px;
-  border: 2px solid var(--bg-darker);
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: var(--accent-primary);
-}
-
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--bg-hover) var(--bg-darker);
-}
-
-/* WebKitGTK draws native selects with the light GTK theme and ignores their background */
-select {
-  appearance: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 0.75rem center;
-  padding-right: 2rem !important;
-}
-
-option {
-  background: var(--bg-card);
-  color: var(--text-main);
-}
-
-body {
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  background-color: var(--bg-darker);
-  color: var(--text-main);
-  user-select: none;
-}
-
 .app-layout {
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr) 280px;

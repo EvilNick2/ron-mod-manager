@@ -26,6 +26,16 @@ interface LaunchStatus {
   steam_running: boolean;
 }
 const launchStatus = ref<LaunchStatus | null>(null);
+const launchChoice = ref<"ask" | "always" | "never">("ask");
+
+async function setLaunchChoice(choice: "ask" | "always" | "never") {
+  try {
+    await invoke("launch_set_choice", { choice });
+    launchChoice.value = choice;
+  } catch (e) {
+    await showAlert("Could not save the choice: " + e);
+  }
+}
 const launchBusy = ref(false);
 
 async function loadLaunchStatus() {
@@ -114,6 +124,7 @@ onMounted(async () => {
     
     const config: any = await invoke("load_config");
     reportPackUse.value = config.report_pack_use !== false;
+    launchChoice.value = config.launch_update_choice === "always" || config.launch_update_choice === "never" ? config.launch_update_choice : "ask";
     packUseBlocked.value = await invoke("pack_use_blocked");
     if (config.mod_storage_path) {
       store.modStoragePathStore = config.mod_storage_path;
@@ -360,6 +371,12 @@ async function toggleReportPackUse(state: boolean) {
                 Set for Steam account {{ launchStatus.other_account }}, but the game belongs to {{ launchStatus.account }}.
                 <button class="link-btn" @click="setLaunchCheck(true)">Apply to this account</button>
               </p>
+              <label class="sub-label">When an update is found</label>
+              <div class="settings-tabs" style="margin-bottom: 0;">
+                <button class="tab-btn" :class="{ active: launchChoice === 'ask' }" @click="setLaunchChoice('ask')">Ask</button>
+                <button class="tab-btn" :class="{ active: launchChoice === 'always' }" @click="setLaunchChoice('always')">Always update</button>
+                <button class="tab-btn" :class="{ active: launchChoice === 'never' }" @click="setLaunchChoice('never')">Never ask</button>
+              </div>
             </div>
             <div class="field-group">
               <label>Game Files <Info :size="14" class="info-icon" /></label>
@@ -561,6 +578,13 @@ async function toggleReportPackUse(state: boolean) {
 .secondary-action-btn:hover {
   background: var(--bg-card);
   border-color: var(--text-muted);
+}
+
+.sub-label {
+  color: var(--text-main);
+  font-size: 0.85rem;
+  font-weight: 600;
+  margin: 1rem 0 0.4rem;
 }
 
 .launch-status {

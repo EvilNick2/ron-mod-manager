@@ -20,6 +20,9 @@ pub struct AppConfig {
     pub report_pack_use: Option<bool>,
     #[serde(default)]
     pub last_reported_play: Option<u64>,
+    /// What the update check on game start does when it finds an update: "ask" (None), "always" or "never"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_update_choice: Option<String>,
 }
 
 /// Debug builds (`tauri dev`) get their own folder so they never touch the installed app's config, mods or Paks links

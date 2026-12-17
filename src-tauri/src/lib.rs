@@ -4,6 +4,7 @@ mod changelog;
 mod config;
 mod forksync;
 mod hashing;
+mod launch;
 mod launch_opts;
 mod loose;
 mod manage;
@@ -22,6 +23,11 @@ use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(request) = launch::parse_args(&args) {
+        launch::run(request, context);
+    }
     tauri::Builder::default()
         // A second instance would sweep the first one's staging folders, so it focuses the first and exits
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -33,11 +39,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(launch::Pending::default())
         .setup(|app| {
             accounts::init(app.handle());
+            launch::serve(app.handle().clone());
+            // A launch window updating a pack owns its staging folders, so this start leaves them alone
+            let launch_busy = launch::launch_window_open();
             // Runs before the window loads, so before the first scan and before any op can stage
             // Listed now, removed off the main thread so a large leftover does not delay the window
-            if let Ok(mods_dir) = vfs::get_mods_dir(app.handle()) {
+            if let Some(mods_dir) = vfs::get_mods_dir(app.handle()).ok().filter(|_| !launch_busy) {
                 let rolled_back = loose::recover(&mods_dir);
                 if rolled_back > 0 {
                     eprintln!("[LOOSE] Rolled back {} game files of an enable that did not finish", rolled_back);
@@ -111,7 +121,18 @@ pub fn run() {
             api::fetch_mod_metadata,
             api::open_browser_url,
             api::open_game_path,
-            api::launch_game,
+            forksync::fork_sync_preview,
+            forksync::sync_fork,
+            forksync::fork_sync_status,
+            forksync::fork_origin,
+            forksync::link_fork_source,
+            forksync::unlink_fork_source,
+            launch::launch_game,
+            launch::launch_reply,
+            launch::launch_check,
+            launch::launch_update,
+            launch::launch_set_choice,
+            launch::is_launch_mode,
             api::fetch_trending_mods,
             api::fetch_latest_mods,
             api::search_nexus_mods,
@@ -159,6 +180,6 @@ pub fn run() {
             usage::set_report_pack_use,
             usage::pack_use_blocked
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }
