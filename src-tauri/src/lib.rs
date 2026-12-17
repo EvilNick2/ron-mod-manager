@@ -2,16 +2,20 @@ mod accounts;
 mod api;
 mod changelog;
 mod config;
+mod forksync;
 mod hashing;
+mod launch_opts;
 mod loose;
 mod manage;
 mod packs;
 mod publish;
 mod server;
 mod sso;
+mod steam;
 mod subscribe;
 mod updater;
 mod usage;
+mod vdf;
 mod vfs;
 
 use tauri::{Emitter, Manager};
@@ -41,6 +45,8 @@ pub fn run() {
                 if let Ok(paks_dir) = vfs::get_paks_dir(app.handle()) {
                     loose::turn_off_changed(&mods_dir, &paks_dir);
                 }
+                let handle = app.handle().clone();
+                std::thread::spawn(move || steam::fix_moved_manager(&handle));
                 let leftovers = vfs::leftover_staging(&mods_dir);
                 if !leftovers.is_empty() {
                     std::thread::spawn(move || vfs::remove_staging(&leftovers));
@@ -122,6 +128,10 @@ pub fn run() {
             loose::pick_game_subfolder,
             loose::game_file_backups,
             loose::restore_all_game_files,
+            steam::steam_launch_status,
+            steam::set_launch_check,
+            steam::close_steam,
+            steam::start_steam,
             api::list_mod_files,
             vfs::toggle_mod,
             vfs::pick_mod_archive,
