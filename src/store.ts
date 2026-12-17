@@ -16,6 +16,52 @@ export interface PackManifest {
   };
   installed_hashes?: Record<string, { hash: string; files: Record<string, string> }>;
   published?: { server: string | null; dirty: boolean };
+  upstream?: { pack_id: string; source?: { kind: string; server?: string }; version?: string | null };
+}
+
+// A fork compared with its source, from fork_sync_status
+export interface ForkStatus {
+  pack_id: string;
+  source_version: string | null;
+  changes: number;
+  needs_you: number;
+}
+
+export interface ModState {
+  name: string;
+  version: string | null;
+  hash: string;
+  nexus_mod_id: number | null;
+}
+
+export type SyncKind = "take_source" | "add" | "offer_remove" | "stays_removed" | "conflict";
+export type SyncChoice = "take" | "keep";
+
+export interface SyncItem {
+  mod_id: string;
+  name: string;
+  kind: SyncKind;
+  default_choice: SyncChoice;
+  source: ModState | null;
+  fork: ModState | null;
+}
+
+export interface ModDetail {
+  version: string | null;
+  file: string | null;
+  addons: string[];
+  loose_files: number | null;
+  changed: number | null;
+}
+
+export interface SyncPreview {
+  source_name: string;
+  source_version: string | null;
+  forked_version: string | null;
+  updates_source: boolean;
+  items: SyncItem[];
+  left_alone: { mod_id: string; name: string; kind: "yours" | "same"; source: ModState | null; fork: ModState | null }[];
+  compare: Record<string, { fork: ModDetail; source: ModDetail }>;
 }
 
 export interface ServerUser {
@@ -145,6 +191,9 @@ export const store = reactive({
   cancelling: {} as Record<string, true>,
   dialogs: [] as DialogRequest[],
   packUpdates: {} as Record<string, UpdateCheck>,
+  forkSync: {} as Record<string, ForkStatus>,
+  // The fork whose sync preview is open
+  forkSyncFor: null as string | null,
   packChangelog: null as PackChangelogRequest | null,
   closeBlocked: null as CloseBlocked | null
 });

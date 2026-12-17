@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { computed, ref, watch } from "vue";
-import { Copy, FileText, Link, Repeat, Users } from "lucide-vue-next";
+import { ArrowLeftRight, Copy, FileText, Link, Repeat, Users } from "lucide-vue-next";
 import { store } from "../store";
 import {
-  canPublish, copyInviteLink, copyText, formatSize, hostOf, openPackChangelog, switchPackLink, updateLine
+  canPublish, changeCount, copyInviteLink, copyText, formatSize, hostOf, linkForkSource, openForkSync, openPackChangelog, switchPackLink,
+  updateLine, versionText
 } from "../packActions";
 
 // Matches subscribe::DRIVE_GONE, shown before the first update check comes back
@@ -17,7 +18,23 @@ const publishedTo = computed(() => pack.value?.published?.server ?? null);
 const check = computed(() => (pack.value ? store.packUpdates[pack.value.pack_id] : undefined));
 const busy = computed(() => !!(pack.value && store.inFlight[pack.value.pack_id]));
 
+const forkStatus = computed(() => (pack.value ? store.forkSync[pack.value.pack_id] : undefined));
+
 const size = ref<number | null>(null);
+// The pack a fork was made from or last synced with, from its changelog. Null for a pack that is not a fork.
+const origin = ref<{ name: string; version: string | null } | null>(null);
+const oldFork = computed(() => !!(pack.value && origin.value && !pack.value.upstream && !pack.value.source));
+
+const syncNote = computed(() => {
+  const s = forkStatus.value;
+  if (!s) return "";
+  if (s.changes === 0) return "Up to date with the source.";
+  const auto = s.changes - s.needs_you;
+  const parts = [];
+  if (auto > 0) parts.push(auto === 1 ? "1 applies on its own" : `${auto} apply on their own`);
+  if (s.needs_you > 0) parts.push(`${s.needs_you} ${s.needs_you === 1 ? "needs" : "need"} you`);
+  return `${changeCount(s.changes)} in the source since you forked. ${parts.join(", ")}.`;
+});
 const sizeError = ref(false);
 // Shown only when there is history to show, from the pack server or the saved changelog.json
 const hasChangelog = ref(false);
@@ -60,6 +77,19 @@ async function loadSize(packId: string) {
   }
 }
 
+let originSeq = 0;
+
+async function loadOrigin(packId: string) {
+  const seq = ++originSeq;
+  origin.value = null;
+  try {
+    const found = await invoke("fork_origin", { packId }) as { name: string; version: string | null } | null;
+    if (seq === originSeq) origin.value = found;
+  } catch (e) {
+    console.error("Failed to read where the fork came from:", e);
+  }
+}
+
 let changelogSeq = 0;
 
 // One call per pack shown. A server pack asks its server and falls back to the saved file, others only read the file.
@@ -84,6 +114,15 @@ watch(
   { immediate: true },
 );
 
+// A sync moves the base, so the origin is read again whenever the fork's status comes back
+watch(
+  () => (pack.value ? [pack.value.pack_id, pack.value.upstream?.pack_id ?? "", forkStatus.value] : null),
+  (key) => {
+    if (key && pack.value) loadOrigin(pack.value.pack_id);
+  },
+  { immediate: true },
+);
+
 async function copySourceInvite() {
   const invite = pack.value?.source?.invite;
   if (invite) await copyText(invite);
@@ -95,6 +134,14 @@ function showChangelog() {
 
 function switchLink() {
   if (pack.value) switchPackLink(pack.value);
+}
+
+function syncFromSource() {
+  if (pack.value) openForkSync(pack.value);
+}
+
+function linkSource() {
+  if (pack.value && origin.value) linkForkSource(pack.value, origin.value.name);
 }
 
 function manageAccess() {
@@ -125,6 +172,19 @@ function manageAccess() {
         <span class="detail-label">Installed</span>
         <span class="detail-value">{{ installedDate }}</span>
       </div>
+
+      <template v-if="origin && !fromServer">
+        <div class="detail-row">
+          <span class="detail-label">Forked from</span>
+          <span class="detail-value">{{ origin.name }} {{ versionText(origin.version) }}</span>
+        </div>
+        <div class="detail-row" v-if="forkStatus?.source_version">
+          <span class="detail-label">Source now</span>
+          <span class="detail-value source-now">{{ versionText(forkStatus.source_version) }}</span>
+        </div>
+        <p v-if="oldFork" class="detail-note">This fork was made before forks kept a link to their source, so it cannot sync yet.</p>
+        <p v-else-if="syncNote" class="detail-note" :class="{ 'is-sync': forkStatus?.changes }">{{ syncNote }}</p>
+      </template>
 
       <template v-if="fromServer">
         <div class="detail-row" v-if="pack.source?.server">
@@ -162,6 +222,12 @@ function manageAccess() {
       </template>
 
       <div class="action-list">
+        <button v-if="pack.upstream && (!forkStatus || forkStatus.changes > 0)" class="pack-btn blue" @click="syncFromSource" :disabled="busy">
+          <ArrowLeftRight :size="15" color="#3b82f6" /> Sync from source...
+        </button>
+        <button v-if="oldFork" class="pack-btn blue" @click="linkSource" :disabled="busy">
+          <ArrowLeftRight :size="15" color="#3b82f6" /> Link to source...
+        </button>
         <template v-if="publishedTo">
           <button class="pack-btn" @click="copyInviteLink(pack)">
             <Link :size="15" color="#a1a1aa" /> Copy invite link
@@ -295,6 +361,11 @@ function manageAccess() {
   color: #fb7185;
 }
 
+.detail-note.is-sync,
+.source-now {
+  color: #3b82f6;
+}
+
 .pack-dirty {
   align-self: flex-start;
   background: rgba(245, 158, 11, 0.12);
@@ -330,6 +401,11 @@ function manageAccess() {
 
 .pack-btn:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+
+.pack-btn.blue {
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #3b82f6;
 }
 
 .pack-btn:disabled {

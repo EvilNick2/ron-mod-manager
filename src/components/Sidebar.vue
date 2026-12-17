@@ -5,8 +5,9 @@ import { store, type PackManifest } from "../store";
 import {
   applyPack, loadPacks, loadPresets, refreshMods, publishPack, copyInviteLink, progressLine, packLabel,
   importArchive, addPackFromLink, createPack, updatePack, verifyPack, forkPack, leavePack, updateLine, updateStatusLine,
-  canCancel, cancelPackOp, canPublish, exportPackZip, exportPresetZip, SIGN_IN_PREFIX
+  canCancel, cancelPackOp, canPublish, exportPackZip, exportPresetZip, SIGN_IN_PREFIX, forkSyncLine, openForkSync
 } from "../packActions";
+import ForkSyncModal from "./ForkSyncModal.vue";
 import { showAlert, showConfirm, showPrompt } from "../dialogs";
 import { 
   Package, 
@@ -377,6 +378,14 @@ async function launchGame() {
             >Update</button>
           </div>
           <span v-else-if="updateStatusLine(store.packUpdates[pack.pack_id])" class="pack-update-text">{{ updateStatusLine(store.packUpdates[pack.pack_id]) }}</span>
+          <div v-if="store.forkSync[pack.pack_id]?.changes" class="pack-update">
+            <span class="pack-update-text">{{ forkSyncLine(store.forkSync[pack.pack_id]) }}</span>
+            <button
+              class="pack-update-btn"
+              @click.stop="openForkSync(pack)"
+              :disabled="!!store.inFlight[pack.pack_id]"
+            >Sync</button>
+          </div>
           <div v-if="store.packProgress[pack.pack_id]" class="pack-progress-row">
             <p class="pack-progress">{{ progressLine(store.packProgress[pack.pack_id]) }}</p>
             <button
@@ -448,6 +457,11 @@ async function launchGame() {
         <Settings :size="18" color="#94a3b8" /> Settings
       </button>
     </div>
+    <Teleport to="body">
+      <transition name="fade">
+        <ForkSyncModal v-if="store.forkSyncFor" />
+      </transition>
+    </Teleport>
   </aside>
 </template>
 
