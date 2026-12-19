@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { computed, reactive, ref, watch } from "vue";
-import { store, type ModDetail, type ModState, type SyncChoice, type SyncItem, type SyncPreview } from "../store";
+import { store, clashText, type ModDetail, type ModState, type SyncChoice, type SyncItem, type SyncPreview } from "../store";
 import { alertSyncFailure, syncFork, versionText } from "../packActions";
 
 interface Row {
@@ -225,7 +225,10 @@ async function sync() {
               <tr class="group"><td colspan="5">Applies on its own</td></tr>
               <tr v-for="row in automatic" :key="row.id">
                 <td><input type="checkbox" :checked="picks[row.id] === 'take'" @change="toggle(row.id)" /></td>
-                <td><span class="tag" :class="row.tagClass">{{ row.tag }}</span>{{ row.name }}</td>
+                <td>
+                  <span class="tag" :class="row.tagClass">{{ row.tag }}</span>{{ row.name }}
+                  <div v-if="row.item && clashText(row.item)" class="clash">{{ clashText(row.item) }}</div>
+                </td>
                 <td>{{ row.source }}</td>
                 <td class="muted">{{ row.fork }}</td>
                 <td v-if="picks[row.id] !== 'take'" class="muted">Skipped, shows next time</td>
@@ -239,7 +242,10 @@ async function sync() {
                 <td>
                   <input v-if="row.item?.kind === 'offer_remove'" type="checkbox" :checked="picks[row.id] === 'take'" @change="toggle(row.id)" />
                 </td>
-                <td><span class="tag" :class="row.tagClass">{{ row.tag }}</span>{{ row.name }}</td>
+                <td>
+                  <span class="tag" :class="row.tagClass">{{ row.tag }}</span>{{ row.name }}
+                  <div v-if="row.item && clashText(row.item)" class="clash">{{ clashText(row.item) }}</div>
+                </td>
                 <td :class="{ muted: row.item?.kind === 'offer_remove' }">{{ row.source }}</td>
                 <td>{{ row.fork }}</td>
                 <td v-if="row.item?.kind === 'conflict'">
@@ -372,6 +378,11 @@ async function sync() {
 .sync td.muted,
 .muted {
   color: var(--text-muted);
+}
+
+.clash {
+  font-size: 0.78rem;
+  color: #facc15;
 }
 
 .tag {

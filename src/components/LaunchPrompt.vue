@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import type { PackProgress, SyncPreview, UpdateCheck } from "../store";
+import { clashText, type PackProgress, type SyncPreview, type UpdateCheck } from "../store";
 import { formatSize, progressLine } from "../packActions";
 
 // Matches launch::LaunchCheck
@@ -152,6 +152,7 @@ onUnmounted(() => {
       <div class="lp-changes">
         <div v-for="i in autoRows" :key="'s' + i.mod_id">
           <span class="lp-tag" :class="i.kind === 'add' ? 'lp-new' : 'lp-up'">{{ i.kind === "add" ? "Added" : "Updated" }}</span>{{ i.name }}<span v-if="i.kind !== 'add' && i.source?.version" class="lp-ver"> {{ i.fork?.version ?? "?" }} to {{ i.source.version }}</span>
+          <div v-if="clashText(i)" class="lp-clash">{{ clashText(i) }}</div>
         </div>
         <div v-for="i in reviewRows" :key="'r' + i.mod_id"><span class="lp-tag lp-con">{{ i.kind === "conflict" ? "Conflict" : "Removed" }}</span>{{ i.name }}<span class="lp-ver"> kept as yours for now</span></div>
       </div>
@@ -276,6 +277,11 @@ onUnmounted(() => {
 .lp-con {
   background: rgba(250, 204, 21, 0.18);
   color: #facc15;
+}
+
+.lp-clash {
+  color: #facc15;
+  font-size: 0.78rem;
 }
 
 .lp-ver {

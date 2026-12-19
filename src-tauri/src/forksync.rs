@@ -54,6 +54,9 @@ pub struct SyncItem {
     pub default_choice: SyncChoice,
     pub source: Option<ModState>,
     pub fork: Option<ModState>,
+    /// The fork's other mods that place some of the same game files as the source's copy
+    #[serde(default)]
+    pub clashes: Vec<crate::loose::Clash>,
 }
 
 /// Compares a fork with its source against the base they share, one row per mod that needs showing, sorted by mod id.
@@ -78,7 +81,7 @@ pub fn plan_sync(base: &BTreeMap<String, ModState>, source: &BTreeMap<String, Mo
         };
         let default_choice = if kind.is_automatic() { SyncChoice::Take } else { SyncChoice::Keep };
         let name = s.or(f).or(b).map(|m| m.name.clone()).unwrap_or_default();
-        items.push(SyncItem { mod_id: id.clone(), name, kind, default_choice, source: s.cloned(), fork: f.cloned() });
+        items.push(SyncItem { mod_id: id.clone(), name, kind, default_choice, source: s.cloned(), fork: f.cloned(), clashes: Vec::new() });
     }
     items
 }
@@ -134,6 +137,14 @@ impl Origin {
         match self {
             Origin::Installed { newer: Some((_, r)), .. } | Origin::Remote { manifest: r, .. } => Ok(crate::publish::remote_states(r)),
             Origin::Installed { dir, manifest, .. } => states_cached(dir, manifest, true),
+        }
+    }
+
+    /// The source's folder of a mod, when its files are on disk
+    fn mod_dir(&self, id: &str) -> Option<PathBuf> {
+        match self {
+            Origin::Installed { dir, newer: None, .. } => Some(dir.join(id)),
+            _ => None,
         }
     }
 
@@ -309,9 +320,21 @@ fn compare_fork(mods_dir: &Path, fork_id: &str, connect: &dyn Fn(&str) -> Conn) 
     Ok(Compared { origin, base, source, fork, plan })
 }
 
+// Marks each row that brings in a source mod placing game files one of the fork's other mods already places
+fn mark_clashes(plan: &mut [SyncItem], origin: &Origin, fork_dir: &Path, fork: &BTreeMap<String, ModState>) {
+    for item in plan.iter_mut().filter(|i| i.source.is_some()) {
+        let Some(dir) = origin.mod_dir(&item.mod_id) else { continue };
+        let mine = crate::loose::game_paths(&dir, &crate::loose::mod_rules(&dir));
+        let others: Vec<(String, PathBuf)> =
+            fork.iter().filter(|(id, _)| **id != item.mod_id).map(|(id, m)| (m.name.clone(), fork_dir.join(id))).collect();
+        item.clashes = crate::loose::clashes(&mine, others.iter().map(|(n, d)| (n.clone(), d.as_path())));
+    }
+}
+
 fn preview_in(mods_dir: &Path, fork_id: &str, connect: &dyn Fn(&str) -> Conn) -> Result<SyncPreview, String> {
-    let c = compare_fork(mods_dir, fork_id, connect)?;
+    let mut c = compare_fork(mods_dir, fork_id, connect)?;
     let fork_dir = mods_dir.join(fork_id);
+    mark_clashes(&mut c.plan, &c.origin, &fork_dir, &c.fork);
     let mut left_alone = Vec::new();
     for (id, mine) in c.fork.iter().filter(|(id, _)| !c.base.mods.contains_key(*id)) {
         let kind = match c.source.get(id) {
@@ -662,7 +685,7 @@ mod tests {
         let plan = plan_sync(&map(&[("1", "a")]), &map(&[("1", "b")]), &map(&[("1", "a")]));
         assert_eq!(plan, [SyncItem {
             mod_id: "1".into(), name: "Mod 1".into(), kind: SyncKind::TakeSource, default_choice: SyncChoice::Take,
-            source: Some(st("Mod 1", "b")), fork: Some(st("Mod 1", "a")),
+            source: Some(st("Mod 1", "b")), fork: Some(st("Mod 1", "a")), clashes: Vec::new(),
         }]);
     }
 
@@ -791,6 +814,29 @@ mod tests {
 
     fn row(id: &str, kind: SyncKind) -> (String, SyncKind) {
         (id.to_string(), kind)
+    }
+
+    // Gives a mod a voice line placed in the game, the same file for every mod
+    fn put_voice(dir: &Path, name: &str) {
+        fs::create_dir_all(dir.join("VO")).unwrap();
+        fs::write(dir.join("VO/line.ogg"), name).unwrap();
+        let meta = serde_json::json!({"name": name, "deploy": [{"from": "VO", "to": "ReadyOrNot/Content/VO_MOD/SWATJudge"}]});
+        fs::write(dir.join("metadata.json"), meta.to_string()).unwrap();
+    }
+
+    #[test]
+    fn preview_flags_a_source_mod_that_clashes_with_one_of_yours() {
+        let (mods, fork) = forked();
+        put_voice(&mods.join("Src/4"), "Mod 4");
+        put_mod(&fork, "9", "1", b"mine-only");
+        put_voice(&fork.join("9"), "Accent");
+        let mut man = packs::read_manifest(&fork).unwrap();
+        man.mod_ids.push("9".into());
+        packs::write_manifest(&fork, &man).unwrap();
+
+        let p = preview_in(&mods, "Mine", &no_server).unwrap();
+        let flagged: Vec<_> = p.items.iter().filter(|i| !i.clashes.is_empty()).map(|i| (i.mod_id.as_str(), i.clashes.clone())).collect();
+        assert_eq!(flagged, [("4", vec![crate::loose::Clash { name: "Accent".into(), files: 1 }])]);
     }
 
     #[test]

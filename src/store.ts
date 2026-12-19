@@ -44,6 +44,16 @@ export interface SyncItem {
   default_choice: SyncChoice;
   source: ModState | null;
   fork: ModState | null;
+  // Your mods that place some of the same game files, matches loose::Clash
+  clashes: { name: string; files: number }[];
+}
+
+/** "Clashes with A and B. Only one can be on at a time.", or "" */
+export function clashText(item: SyncItem): string {
+  const names = item.clashes.map((c) => c.name);
+  if (!names.length) return "";
+  const list = names.length === 1 ? names[0] : names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
+  return `Clashes with ${list}. Only one can be on at a time.`;
 }
 
 export interface ModDetail {
