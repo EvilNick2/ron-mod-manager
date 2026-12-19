@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { FolderOpen, Plus, Trash2 } from "lucide-vue-next";
 
 // Matches loose::DeployRule
@@ -45,6 +45,28 @@ const unplaced = computed(() => {
   return Math.max(0, total - covered);
 });
 
+// Matches loose::Clash
+const clashes = ref<{ name: string; files: number }[]>([]);
+let clashTimer: ReturnType<typeof setTimeout> | undefined;
+
+function cleaned(): DeployRule[] {
+  return rows.value
+    .map((r) => ({ from: r.from.trim(), to: r.to.trim().replace(/^[\\/]+|[\\/]+$/g, "").replace(/\\/g, "/") }))
+    .filter((r) => r.from || r.to);
+}
+
+watch(rows, () => {
+  clearTimeout(clashTimer);
+  clashTimer = setTimeout(async () => {
+    const rules = cleaned().filter((r) => r.from && r.to);
+    try {
+      clashes.value = await invoke("deploy_clashes", { key: props.modKey, rules });
+    } catch (e) {
+      console.error("Failed to check for clashes:", e);
+    }
+  }, 300);
+}, { deep: true });
+
 function addRow() {
   rows.value.push({ from: folders.value[0]?.path ?? "", to: "" });
 }
@@ -65,9 +87,7 @@ function removeRow(i: number) {
 
 async function save() {
   error.value = "";
-  const rules = rows.value
-    .map((r) => ({ from: r.from.trim(), to: r.to.trim().replace(/^[\\/]+|[\\/]+$/g, "").replace(/\\/g, "/") }))
-    .filter((r) => r.from || r.to);
+  const rules = cleaned();
   if (rules.some((r) => !r.from || !r.to)) {
     error.value = "Each row needs a mod folder and a game folder.";
     return;
@@ -102,6 +122,9 @@ async function save() {
       </div>
       <button class="rule-add" @click="addRow"><Plus :size="14" color="#22c55e" /> Add a folder</button>
       <p v-if="unplaced" class="rules-hint warn">{{ unplaced }} of the mod's files are in no folder above and stay out of the game.</p>
+      <p v-for="c in clashes" :key="c.name" class="rules-hint warn">
+        {{ c.name }} already places {{ c.files }} of these files. Only one of them can be on at a time.
+      </p>
       <p v-if="error" class="rules-error">{{ error }}</p>
       <div class="rule-actions">
         <button class="secondary-btn" :disabled="saving" @click="emit('cancel')">Cancel</button>

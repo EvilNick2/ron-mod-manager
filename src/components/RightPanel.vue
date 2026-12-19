@@ -111,6 +111,20 @@ const canSetFile = computed(() => {
 
 watch(() => store.selectedMod?.id, () => { fileChoices.value = null; pickerAddon.value = null; editingRules.value = false; });
 
+// Other mods that place the same game files, matches loose::Clash
+const ruleClashes = ref<{ name: string; files: number }[]>([]);
+watch(() => [store.selectedMod?.id, JSON.stringify(store.selectedMod?.deploy ?? [])], async ([id]) => {
+  ruleClashes.value = [];
+  const mod = store.selectedMod;
+  if (!mod || mod.is_online || !mod.deploy?.length) return;
+  try {
+    const found = await invoke("deploy_clashes", { key: id, rules: null }) as { name: string; files: number }[];
+    if (store.selectedMod?.id === id) ruleClashes.value = found;
+  } catch (e) {
+    console.error("Failed to check for clashes:", e);
+  }
+}, { immediate: true });
+
 const installedFileText = computed(() => {
   const mod = store.selectedMod;
   const file = mod?.installed_file;
@@ -381,6 +395,9 @@ const cleanDescription = computed(() => {
             <span class="rule-arrow">to</span>
             <span class="rule-to-path">{{ r.to }}</span>
           </div>
+          <p v-for="c in ruleClashes" :key="c.name" class="game-files-unset">
+            Clashes with {{ c.name }}, which places {{ c.files }} of the same files. Only one of them can be on at a time.
+          </p>
           <button v-if="!locked" class="add-addon-btn" @click="editingRules = true">
             {{ store.selectedMod.deploy?.length ? "Change where they go" : "Set up game files" }}
           </button>
