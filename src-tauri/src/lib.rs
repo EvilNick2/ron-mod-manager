@@ -144,6 +144,7 @@ pub fn run() {
             vfs::set_addon_file,
             loose::deploy_setup,
             loose::set_deploy_rules,
+            loose::deploy_clashes,
             loose::program_files_to_allow,
             loose::allow_program_files,
             loose::pick_game_subfolder,

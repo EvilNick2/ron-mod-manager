@@ -834,6 +834,80 @@ pub(crate) fn save_rules(mods_dir: &Path, paks_dir: &Path, key: &str, rules: &[D
     Ok(())
 }
 
+/// The game relative paths the rules place, lowercased with forward slashes since Windows ignores case.
+/// Rules that cannot be placed give nothing.
+pub(crate) fn game_paths(mod_dir: &Path, rules: &[DeployRule]) -> std::collections::BTreeSet<String> {
+    planned(mod_dir, Path::new(""), rules)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, dst)| dst.to_string_lossy().replace('\\', "/").to_lowercase())
+        .collect()
+}
+
+/// Another mod that places some of the same game files
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Clash {
+    pub name: String,
+    pub files: usize,
+}
+
+/// Each of `others`, as (name, folder), that places any of `mine`, with how many
+pub(crate) fn clashes<'a>(mine: &std::collections::BTreeSet<String>, others: impl IntoIterator<Item = (String, &'a Path)>) -> Vec<Clash> {
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    others
+        .into_iter()
+        .filter_map(|(name, dir)| {
+            let rules = mod_rules(dir);
+            let files = if rules.is_empty() { 0 } else { game_paths(dir, &rules).intersection(mine).count() };
+            (files > 0).then_some(Clash { name, files })
+        })
+        .collect()
+}
+
+/// The mods that can be on with this one: the rest of its pack, or the other loose mods
+fn peers(mods_dir: &Path, key: &str) -> Vec<String> {
+    match crate::packs::parse_key(key) {
+        Ok(crate::packs::KeyKind::Pack { pack_id, .. }) => crate::packs::read_manifest(&mods_dir.join(&pack_id))
+            .map(|m| m.mod_ids.iter().map(|id| format!("{}/{}", pack_id, id)).collect())
+            .unwrap_or_default(),
+        Ok(crate::packs::KeyKind::Loose(_)) => fs::read_dir(mods_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| matches!(crate::packs::parse_key(n), Ok(crate::packs::KeyKind::Loose(_))))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+    .into_iter()
+    .filter(|k| k != key)
+    .collect()
+}
+
+pub(crate) fn clashes_for(mods_dir: &Path, key: &str, rules: &[DeployRule]) -> Result<Vec<Clash>, String> {
+    let mine = game_paths(&crate::packs::resolve_key(mods_dir, key)?, rules);
+    let dirs: Vec<(String, PathBuf)> = peers(mods_dir, key)
+        .into_iter()
+        .filter_map(|k| Some((mod_name(mods_dir, &k), crate::packs::resolve_key(mods_dir, &k).ok()?)))
+        .collect();
+    Ok(clashes(&mine, dirs.iter().map(|(n, d)| (n.clone(), d.as_path()))))
+}
+
+/// Mods that place some of the same game files as this one, by `rules` or else its saved rules
+#[tauri::command]
+pub fn deploy_clashes(app_handle: tauri::AppHandle, key: String, rules: Option<Vec<DeployRule>>) -> Result<Vec<Clash>, String> {
+    let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
+    let rules = match rules {
+        Some(r) => r,
+        None => mod_rules(&crate::packs::resolve_key(&mods_dir, &key)?),
+    };
+    clashes_for(&mods_dir, &key, &rules)
+}
+
 #[tauri::command]
 pub async fn set_deploy_rules(app_handle: tauri::AppHandle, key: String, rules: Vec<DeployRule>) -> Result<(), String> {
     let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
@@ -1210,6 +1284,23 @@ mod tests {
         assert!(save_rules(&mods, &paks, "183", &[rule("Nope", "ReadyOrNot/Content/X")]).is_err());
         assert!(save_rules(&mods, &paks, "183", &[rule("AUSSIE/SWATJudge", "../x")]).is_err());
         let _ = other;
+    }
+
+    #[test]
+    fn clashes_name_mods_of_the_same_group_that_place_the_same_files() {
+        let (mods, _game, _paks) = setup("clashes");
+        judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        judge(&mods, "184", "readyornot/content/vo_mod/swatjudge");
+        judge(&mods, "185", "ReadyOrNot/Content/VO_MOD/SWATAlpha");
+        judge(&mods, "P/186", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        crate::packs::write_manifest(&mods.join("P"), &crate::packs::PackManifest {
+            pack_id: "P".into(), name: "P".into(), mod_ids: vec!["186".into()], ..Default::default() }).unwrap();
+        let saved = mod_rules(&mods.join("183"));
+        assert_eq!(clashes_for(&mods, "183", &saved).unwrap(), [Clash { name: "Judge 184".into(), files: 2 }]);
+        let moved = [rule("AUSSIE/SWATJudge", "ReadyOrNot/Content/VO_MOD/SWATAlpha")];
+        assert_eq!(clashes_for(&mods, "183", &moved).unwrap(), [Clash { name: "Judge 185".into(), files: 2 }]);
+        assert!(clashes_for(&mods, "P/186", &mod_rules(&mods.join("P/186"))).unwrap().is_empty());
+        assert!(clashes_for(&mods, "183", &[]).unwrap().is_empty());
     }
 
     #[test]
