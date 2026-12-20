@@ -531,9 +531,12 @@ pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(src, dst)
 }
 
+// A symlink needs Developer Mode or admin rights. A hard link needs both on one drive. A copy always works.
 #[cfg(windows)]
 pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
+    std::os::windows::fs::symlink_file(src, dst)
+        .or_else(|_| std::fs::hard_link(src, dst))
+        .or_else(|_| std::fs::copy(src, dst).map(|_| ()))
 }
 
 pub(crate) fn is_deployable(path: &Path) -> bool {
@@ -611,7 +614,8 @@ fn unlink_paks(paks_dir: &Path, key: &str) -> Result<usize, String> {
     Ok(removed)
 }
 
-#[cfg(unix)]
+/// Removes Paks symlinks into the mods folder whose mod file is gone. Hard links and copies on Windows
+/// cannot dangle, so they are left alone.
 pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
     if !mods_dir.exists() {
         return 0;
@@ -634,14 +638,6 @@ pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
         }
     }
     removed + loose
-}
-
-#[cfg(windows)]
-pub(crate) fn sweep_orphans(_paks_dir: &Path, mods_dir: &Path) -> usize {
-    if !mods_dir.exists() {
-        return 0;
-    }
-    crate::loose::sweep(mods_dir)
 }
 
 /// Sets the file by hand for a mod installed before files were recorded. A pack with the mod then has a change to publish.
@@ -2830,6 +2826,41 @@ mod tests {
         assert!(!entry_present(&p.join("7_b.pak")));
         assert!(entry_present(&p.join("5543_a.pak")));
         assert!(p.join("pakchunk0-Windows.pak").exists());
+    }
+
+    // Symlinks need Developer Mode or admin rights, so without them there is nothing to sweep
+    #[cfg(windows)]
+    #[test]
+    fn sweep_orphans_removes_dangling_symlinks_on_windows() {
+        let m = scratch("mods");
+        let p = scratch("paks");
+        fs::create_dir_all(m.join("5543")).unwrap();
+        fs::write(m.join("5543/a.pak"), b"x").unwrap();
+        if std::os::windows::fs::symlink_file(m.join("7/b.pak"), p.join("7_b.pak")).is_err() {
+            eprintln!("symlinks are not allowed here, skipped");
+            return;
+        }
+        std::os::windows::fs::symlink_file(m.join("5543/a.pak"), p.join("5543_a.pak")).unwrap();
+        fs::hard_link(m.join("5543/a.pak"), p.join("5543_c.pak")).unwrap();
+        assert_eq!(sweep_orphans(&p, &m), 1);
+        assert!(!entry_present(&p.join("7_b.pak")));
+        assert!(entry_present(&p.join("5543_a.pak")));
+        assert!(entry_present(&p.join("5543_c.pak")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_link_on_windows_gives_a_symlink_when_allowed() {
+        let m = scratch("mods");
+        let p = scratch("paks");
+        fs::create_dir_all(&m).unwrap();
+        fs::create_dir_all(&p).unwrap();
+        fs::write(m.join("a.pak"), b"mod").unwrap();
+        create_link(&m.join("a.pak"), &p.join("1_a.pak")).unwrap();
+        assert_eq!(fs::read(p.join("1_a.pak")).unwrap(), b"mod");
+        let allowed = std::os::windows::fs::symlink_file(m.join("a.pak"), p.join("probe.pak")).is_ok();
+        let is_link = fs::symlink_metadata(p.join("1_a.pak")).unwrap().file_type().is_symlink();
+        assert_eq!(is_link, allowed);
     }
 
     #[test]

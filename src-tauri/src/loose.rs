@@ -508,10 +508,14 @@ fn is_ours(link: &DeployedLink, mods_dir: &Path) -> bool {
         && fs::read_link(&link.path).is_ok_and(|t| t.starts_with(mods_dir))
 }
 
-// A hard link or copy cannot be told from a game file, its size is the best check
+// A symlink is checked as on unix. A hard link or copy cannot be told from a game file, its size is the best check.
 #[cfg(windows)]
-fn is_ours(link: &DeployedLink, _mods_dir: &Path) -> bool {
-    fs::symlink_metadata(&link.path).is_ok_and(|m| m.is_file() && m.len() == link.size)
+fn is_ours(link: &DeployedLink, mods_dir: &Path) -> bool {
+    match fs::symlink_metadata(&link.path) {
+        Ok(m) if m.file_type().is_symlink() => fs::read_link(&link.path).is_ok_and(|t| t.starts_with(mods_dir)),
+        Ok(m) => m.is_file() && m.len() == link.size,
+        Err(_) => false,
+    }
 }
 
 /// Also finishes or rolls back a deploy a crash cut short, since each step leaves a state this reads:
