@@ -5,6 +5,8 @@
   "windows": ["main", "launch-*"],
   "permissions": [
     "core:default",
+    "core:window:allow-set-size",
+    "core:window:allow-center",
     "opener:default",
     "updater:default",
     "clipboard-manager:allow-write-text"

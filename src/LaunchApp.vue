@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { onMounted, onUnmounted, ref } from "vue";
 import LaunchPrompt from "./components/LaunchPrompt.vue";
 
 // Set when the main app opened this window, which then answers the waiting launch instead of starting the game
@@ -11,15 +13,44 @@ function play(changed: boolean) {
     : invoke("launch_reply", { id: props.requestId, changed });
   done.catch((e) => console.error("Failed to start the game:", e));
 }
+
+// The window takes the height of what the prompt shows, so a short check is not a tall empty window
+const WIDTH = 480;
+const PADDING = 28 * 2;
+const body = ref<HTMLElement | null>(null);
+let observer: ResizeObserver | null = null;
+let lastHeight = 0;
+
+async function fit() {
+  if (!body.value) return;
+  const height = Math.min(720, Math.max(180, Math.ceil(body.value.offsetHeight) + PADDING));
+  if (height === lastHeight) return;
+  lastHeight = height;
+  const win = getCurrentWindow();
+  try {
+    await win.setSize(new LogicalSize(WIDTH, height));
+    await win.center();
+  } catch (e) {
+    console.warn("Could not fit the launch window:", e);
+  }
+}
+
+onMounted(() => {
+  observer = new ResizeObserver(() => fit());
+  if (body.value) observer.observe(body.value);
+});
+onUnmounted(() => observer?.disconnect());
 </script>
 
 <template>
   <div class="launch-window">
-    <div class="brand">
-      <span class="brand-title">RoN</span>
-      <span class="brand-sub">Mod Manager</span>
+    <div ref="body">
+      <div class="brand">
+        <span class="brand-title">RoN</span>
+        <span class="brand-sub">Mod Manager</span>
+      </div>
+      <LaunchPrompt @done="play" />
     </div>
-    <LaunchPrompt @done="play" />
   </div>
 </template>
 
