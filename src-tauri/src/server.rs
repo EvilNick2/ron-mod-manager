@@ -1829,6 +1829,7 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::scratch;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread::JoinHandle;
@@ -2079,12 +2080,6 @@ mod tests {
         assert!(raw.contains(&format!("user-agent: ron-mod-manager/{}\r\n", env!("CARGO_PKG_VERSION"))));
         assert_eq!(me.role.as_deref(), Some("owner"));
         assert!(me.packs.is_empty());
-    }
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]

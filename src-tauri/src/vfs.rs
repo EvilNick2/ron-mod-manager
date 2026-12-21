@@ -2709,12 +2709,7 @@ pub async fn remove_addon(app_handle: tauri::AppHandle, mod_id: String, filename
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::testutil::scratch;
 
     #[test]
     fn stand_in_game_mirrors_the_real_one_without_touching_it() {

@@ -718,6 +718,7 @@ pub async fn publish_pack_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::scratch;
     use crate::accounts::{save_session_in, MemoryStore, Session};
     use crate::packs::{BaseSnapshot, Changelog, PackSource};
     use crate::server::fake::{FakeServer, BASE};
@@ -735,12 +736,6 @@ mod tests {
     const TAKEN: &str = "Someone else already has a pack with this id on the server. Rename the pack, or ask its creator to add you as an editor.";
 
     type ModSpec<'a> = (&'a str, Vec<(&'a str, String)>);
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn put_mod(pack_dir: &Path, id: &str, files: &[(&str, String)]) {
         for (path, body) in files {

@@ -376,12 +376,7 @@ pub fn answer_mods_base(app_handle: AppHandle, base: Option<String>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::testutil::scratch;
 
     fn put(base: &Path, rel: &str, bytes: &[u8]) {
         let p = base.join(rel);

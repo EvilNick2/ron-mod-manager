@@ -236,8 +236,7 @@ mod tests {
                 let session = Session { token: "tok".into(), user: User { id: id.into(), name: id.into(), role: None } };
                 save_session_in(&*store, BASE, &session).unwrap();
             }
-            let mods_dir = std::env::temp_dir().join(format!("ron-test-manage-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&mods_dir).unwrap();
+            let mods_dir = crate::testutil::scratch("manage");
             let manifest = RemoteManifest {
                 format: FORMAT,
                 pack_id: PACK.into(),

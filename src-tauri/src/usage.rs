@@ -269,6 +269,7 @@ pub async fn report_pack_use_on_open(app_handle: AppHandle) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::scratch;
     use crate::accounts::MemoryStore;
     use crate::packs::{write_manifest, PackManifest, PackSource, Published};
     use crate::server::fake::{FakeServer, BASE};
@@ -322,12 +323,6 @@ mod tests {
 
     fn played(n: u64) -> String {
         fixture(&format!(r#""LastPlayed"		"{}""#, n))
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-usage-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn put_account(root: &Path, id: &str, vdf: &str) {

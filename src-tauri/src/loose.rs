@@ -970,12 +970,7 @@ pub async fn set_deploy_rules(app_handle: tauri::AppHandle, key: String, rules: 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::testutil::scratch;
 
     fn put(root: &Path, rel: &str, body: &[u8]) {
         let path = root.join(rel);

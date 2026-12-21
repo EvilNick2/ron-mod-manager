@@ -1644,6 +1644,7 @@ pub async fn verify_linked_pack(app_handle: tauri::AppHandle, pack_id: String) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::scratch;
     use crate::accounts::{save_session_in, session_in, Conn, MemoryStore, Session};
     use crate::hashing;
     use crate::packs;
@@ -1662,12 +1663,6 @@ mod tests {
     const VIEWER: &str = "viewer";
     const SIGNED_OUT: &str = "Signed out of packs.test. Sign in again in Settings.";
     const UNAVAILABLE: &str = "The pack server is not answering. Its daily limit may be reached, try again after 00:00 UTC.";
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     /// A server with an uploader and a viewer, and a signed in session for it
     struct World {

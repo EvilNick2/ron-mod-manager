@@ -667,6 +667,7 @@ pub async fn unlink_fork_source(app_handle: tauri::AppHandle, pack_id: String) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::scratch;
 
     fn st(name: &str, hash: &str) -> ModState {
         ModState { name: name.into(), hash: hash.into(), ..Default::default() }
@@ -753,12 +754,6 @@ mod tests {
         let plan = plan_sync(&map(&[("1", "a"), ("2", "a")]), &source, &map(&[("1", "a"), ("2", "a")]));
         let rows: Vec<_> = plan.iter().map(|i| (i.mod_id.as_str(), i.name.as_str(), i.kind)).collect();
         assert_eq!(rows, [("1", "Renamed", SyncKind::TakeSource), ("2", "Mod 2", SyncKind::OfferRemove), ("3", "Mod 3", SyncKind::Add)]);
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn put_mod(pack_dir: &Path, id: &str, version: &str, pak: &[u8]) {

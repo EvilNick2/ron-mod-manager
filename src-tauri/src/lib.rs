@@ -15,6 +15,8 @@ mod server;
 mod sso;
 mod steam;
 mod subscribe;
+#[cfg(test)]
+mod testutil;
 mod updater;
 mod usage;
 mod vdf;
