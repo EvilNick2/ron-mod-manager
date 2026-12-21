@@ -1788,7 +1788,7 @@ mod tests {
     fn listing(dir: &Path) -> Vec<String> {
         let mut out: Vec<String> = walkdir::WalkDir::new(dir)
             .into_iter()
-            .map(|e| e.unwrap().path().strip_prefix(dir).unwrap().display().to_string())
+            .map(|e| e.unwrap().path().strip_prefix(dir).unwrap().display().to_string().replace('\\', "/"))
             .filter(|p| !p.starts_with(vfs::DOWNLOAD_CACHE))
             .collect();
         out.sort();
@@ -2246,9 +2246,9 @@ mod tests {
         !fs::read_dir(mods).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".import-"))
     }
 
-    #[cfg(unix)]
-    fn inode(path: &Path) -> u64 {
-        std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap())
+    // Which file on disk a path is, so a test can tell a file was kept rather than written again
+    fn inode(path: &Path) -> (u64, u64) {
+        vfs::file_id(path).unwrap().id
     }
 
     #[test]
@@ -2290,8 +2290,7 @@ mod tests {
         add(&w, &mods, &paks).unwrap();
         let pack_dir = mods.join(PACK);
         let kept = [pack_dir.join("3063").join(A_PAK), pack_dir.join("3311/addons").join(W_PAK)];
-        #[cfg(unix)]
-        let inodes: Vec<u64> = kept.iter().map(|p| inode(p)).collect();
+        let inodes: Vec<(u64, u64)> = kept.iter().map(|p| inode(p)).collect();
         let meta_3063 = fs::read(pack_dir.join("3063/metadata.json")).unwrap();
 
         let (mut next, _) = bumped(&w, &manifest);
@@ -2306,7 +2305,6 @@ mod tests {
         assert_eq!((summary.added, summary.changed), (1, 1));
         assert!(summary.removed_keys.is_empty() && summary.failed_deletes.is_empty());
         assert_eq!((summary.pack.pack_id.as_str(), summary.pack.version.as_deref()), (PACK, Some("1.1")));
-        #[cfg(unix)]
         assert_eq!(kept.iter().map(|p| inode(p)).collect::<Vec<_>>(), inodes);
         assert_eq!(fs::read(pack_dir.join("3063/metadata.json")).unwrap(), meta_3063);
         assert_eq!(fs::read(pack_dir.join("3311").join(B_PAK)).unwrap(), b"blood-v2");
@@ -2860,7 +2858,7 @@ mod tests {
         assert_eq!(w.downloads(), downloads);
         assert!(no_staging(&mods));
         let mut after = listing(&mods);
-        after.retain(|p| *p != Path::new(ID).join(packs::CHANGELOG_FILE).display().to_string());
+        after.retain(|p| *p != format!("{}/{}", ID, packs::CHANGELOG_FILE));
         assert_eq!(after, before);
     }
 

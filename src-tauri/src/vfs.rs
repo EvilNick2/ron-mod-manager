@@ -3316,6 +3316,19 @@ mod tests {
         sweep_staging(&m.join("missing"));
     }
 
+    // A folder opened to set its times. Windows only opens folders with FILE_FLAG_BACKUP_SEMANTICS.
+    fn dir_handle(dir: &Path) -> fs::File {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+            options.access_mode(0x100).custom_flags(0x0200_0000);
+        }
+        options.open(dir).unwrap()
+    }
+
     #[test]
     fn sweep_staging_removes_only_week_old_download_caches() {
         let m = scratch("sweep-cache");
@@ -3323,7 +3336,7 @@ mod tests {
         put(&cache, "Old/aa", b"a");
         put(&cache, "New/bb", b"b");
         let old = std::time::SystemTime::now() - CACHE_MAX_AGE - std::time::Duration::from_secs(60);
-        fs::File::open(cache.join("Old")).unwrap().set_modified(old).unwrap();
+        dir_handle(&cache.join("Old")).set_modified(old).unwrap();
         sweep_staging(&m);
         assert_eq!(names(&cache), vec!["New"]);
     }

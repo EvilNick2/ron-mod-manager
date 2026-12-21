@@ -131,7 +131,7 @@ pub(crate) fn convert_wavs(mod_dir: &Path, progress: &mut dyn FnMut(usize, usize
         for (done, (wav, result)) in rx.iter().enumerate() {
             if let Err(e) = result {
                 eprintln!("[LOOSE] {}", e);
-                failed.push(wav.strip_prefix(mod_dir).unwrap_or(wav).to_string_lossy().to_string());
+                failed.push(wav.strip_prefix(mod_dir).unwrap_or(wav).to_string_lossy().replace('\\', "/"));
             }
             progress(done + 1, total);
         }

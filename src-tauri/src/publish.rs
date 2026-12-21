@@ -1771,6 +1771,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows cannot create these names to test with")]
     fn names_windows_cannot_store_are_refused() {
         let refused = |name: &str, path: &str| {
             let pack_dir = pack_fixture(name, &base_mods());
@@ -1789,6 +1790,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "a case-insensitive disk cannot hold both names")]
     fn case_only_duplicates_are_refused() {
         let pack_dir = pack_fixture("win-case", &base_mods());
         put_mod(&pack_dir, "3063", &[("Foo.pak", "a".to_string()), ("foo.pak", "b".to_string())]);
