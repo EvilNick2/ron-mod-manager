@@ -56,7 +56,7 @@ pub fn load_config(app_handle: tauri::AppHandle) -> Result<AppConfig, String> {
         return Ok(AppConfig::default());
     }
     
-    let contents = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let contents = retry_shared(|| fs::read_to_string(&path)).map_err(|e| e.to_string())?;
     let config: AppConfig = serde_json::from_str(&contents).unwrap_or_default();
     
     Ok(config)
@@ -70,10 +70,25 @@ pub fn save_config(app_handle: tauri::AppHandle, config: AppConfig) -> Result<()
 
 // A load during a save must see a whole file, because load_config turns a parse failure into defaults.
 // The temp name is unique so two saves at once cannot write into the same file.
+// Windows refuses to replace a file another handle has open, and to open one being replaced, with Access is
+// denied. Both last only as long as the other read or save, so a short wait gets through.
+fn retry_shared<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match op() {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn write_config_file(path: &Path, config: &AppConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&tmp, json).and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
+    fs::write(&tmp, json).and_then(|_| retry_shared(|| fs::rename(&tmp, path))).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e.to_string()
     })
@@ -321,7 +336,7 @@ mod tests {
             })
             .collect();
         while !writers.iter().all(|w| w.is_finished()) {
-            let text = fs::read_to_string(&path).unwrap();
+            let text = retry_shared(|| fs::read_to_string(&path)).unwrap();
             let read: AppConfig = serde_json::from_str(&text).expect("a load must never see a partial file");
             assert_eq!(read.presets["Mine"].len(), 5000);
         }
