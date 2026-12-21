@@ -569,6 +569,16 @@ pub(crate) fn undeploy(mods_dir: &Path, key: &str) -> Result<usize, String> {
     }
 }
 
+/// The (mod file, game path) pairs of the key's deploy that are still in place as placed
+pub(crate) fn placed_pairs(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let Some(record) = read_record(&record_path(mods_dir, key)) else { return Vec::new() };
+    let Some(game_root) = game_root_for(paks_dir) else { return Vec::new() };
+    let Ok(plan) = planned(mod_dir, &game_root, &mod_rules(mod_dir)) else { return Vec::new() };
+    plan.into_iter()
+        .filter(|(_, dst)| record.links.iter().any(|l| &l.path == dst && is_ours(l, mods_dir)))
+        .collect()
+}
+
 pub(crate) fn is_deployed(mods_dir: &Path, key: &str) -> bool {
     record_path(mods_dir, key).exists()
 }

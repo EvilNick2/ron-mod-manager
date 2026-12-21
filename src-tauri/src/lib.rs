@@ -138,6 +138,8 @@ pub fn run() {
             api::search_nexus_mods,
             vfs::scan_local_mods,
             vfs::mods_link_kind,
+            vfs::relink_mods,
+            vfs::open_developer_settings,
             vfs::refresh_installed_mod_updates,
             vfs::install_mod_archive,
             vfs::set_mod_file,

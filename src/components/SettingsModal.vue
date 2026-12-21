@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { store } from "../store";
 import { refreshMods, loadServers, signInServer, signOutServer, hostOf, checkPackUpdates, acceptInvite, formatSize } from "../packActions";
 import { showAlert, showConfirm } from "../dialogs";
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { X, Globe, Crosshair, Info } from 'lucide-vue-next';
 
 const activeTab = ref("Global");
@@ -116,14 +117,60 @@ async function restoreAllGameFiles() {
 }
 
 // Matches vfs::LinkInfo
-const linkInfo = ref<{ kind: "symlink" | "hard_link" | "copy"; mods_drive: string | null; game_drive: string | null } | null>(null);
+type LinkInfo = {
+  kind: "symlink" | "hard_link" | "copy";
+  mods_drive: string | null;
+  game_drive: string | null;
+  game_free: number | null;
+  game_total: number | null;
+  mods_size: number | null;
+};
+const linkInfo = ref<LinkInfo | null>(null);
+// Set once the user opens the Developer Mode page, until links work
+const devOpened = ref(false);
+const relinkNote = ref("");
+const relinkFailed = ref(false);
+const stillCopying = ref(false);
 
-async function loadLinkInfo() {
+async function loadLinkInfo(recheck = false) {
   try {
-    linkInfo.value = await invoke("mods_link_kind");
+    const was = linkInfo.value?.kind;
+    linkInfo.value = await invoke<LinkInfo>("mods_link_kind", { recheck });
+    stillCopying.value = recheck && linkInfo.value.kind === "copy";
+    if (was === "copy" && linkInfo.value.kind !== "copy") {
+      devOpened.value = false;
+      await relink();
+    }
   } catch (e) {
     linkInfo.value = null;
     console.error("Could not check how mods are linked:", e);
+  }
+}
+
+async function relink() {
+  try {
+    const r = await invoke<{ files: number; freed: number | null }>("relink_mods");
+    relinkFailed.value = false;
+    if (r.files === 0) {
+      relinkNote.value = "";
+      return;
+    }
+    const drive = linkInfo.value?.game_drive ?? "the game drive";
+    relinkNote.value = r.freed
+      ? `Your mods now link instead of copying. ${formatSize(r.freed)} freed on ${drive}.`
+      : "Your mods now link instead of copying.";
+  } catch (e) {
+    relinkFailed.value = true;
+    relinkNote.value = `Your mods are still copies in the game: ${e}`;
+  }
+}
+
+async function openDeveloperMode() {
+  try {
+    await invoke("open_developer_settings");
+    devOpened.value = true;
+  } catch (e) {
+    await showAlert("Could not open Windows Settings: " + e);
   }
 }
 
@@ -131,10 +178,36 @@ const copyNote = computed(() => {
   const info = linkInfo.value;
   if (!info || info.kind !== "copy") return "";
   if (info.mods_drive && info.game_drive && info.mods_drive !== info.game_drive) {
-    return `Your mods are on ${info.mods_drive} and the game is on ${info.game_drive}, so turning a mod on copies it. Choose a mods folder on ${info.game_drive} to link them instead.`;
+    return `Your mods are on ${info.mods_drive} and the game is on ${info.game_drive}, so turning a mod on copies it to ${info.game_drive}.`;
   }
   return "The game's drive cannot link files, so turning a mod on copies it.";
 });
+
+// Moving the mods needs 15% of the game drive left free afterwards
+const roomOnGameDrive = computed(() => {
+  const info = linkInfo.value;
+  if (info?.game_free == null || info.game_total == null || info.mods_size == null) return true;
+  return info.game_free - info.mods_size >= 0.15 * info.game_total;
+});
+
+const devModeNote = computed(() => {
+  const keep = linkInfo.value?.mods_drive ? ` and keep them on ${linkInfo.value.mods_drive}` : "";
+  return `Turn on Developer Mode to link them instead${keep}. Developer Mode is a Windows setting that also lets apps from outside the Store install. Its switch is under For developers.`;
+});
+
+const tooFullNote = computed(() => {
+  const drive = linkInfo.value?.game_drive;
+  return drive && !roomOnGameDrive.value ? `${drive} is too full to hold your mods folder, so they cannot move there.` : "";
+});
+
+// After the Developer Mode page is opened, coming back to the manager checks again
+let stopFocusWatch: (() => void) | null = null;
+onMounted(async () => {
+  stopFocusWatch = await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+    if (focused && devOpened.value) loadLinkInfo(true);
+  });
+});
+onUnmounted(() => stopFocusWatch?.());
 
 onMounted(async () => {
   loadServers();
@@ -293,7 +366,23 @@ async function toggleReportPackUse(state: boolean) {
               <button class="action-btn" @click="pickStorageFolder">Change</button>
               <input type="text" readonly :value="store.modStoragePathStore || store.defaultModStoragePath" placeholder="Default System Storage..." class="path-input" />
             </div>
-            <p v-if="copyNote" class="settings-desc link-warn">{{ copyNote }}</p>
+            <div v-if="copyNote" class="link-warn">
+              <p class="settings-desc">{{ copyNote }}</p>
+              <p class="settings-desc">{{ devModeNote }}</p>
+              <p v-if="tooFullNote" class="settings-desc">{{ tooFullNote }}</p>
+              <div class="link-actions">
+                <button class="action-btn" @click="openDeveloperMode">Open Developer Mode settings</button>
+                <template v-if="devOpened">
+                  <span class="settings-desc">Turned it on?</span>
+                  <button class="action-btn" @click="loadLinkInfo(true)">Check again</button>
+                </template>
+              </div>
+              <p v-if="stillCopying" class="settings-desc">Links still do not work. Make sure the Developer Mode switch is on.</p>
+            </div>
+            <div v-if="relinkNote" class="link-done" :class="{ 'link-warn': relinkFailed }">
+              <p class="settings-desc">{{ relinkNote }}</p>
+              <button v-if="relinkFailed" class="action-btn" @click="relink">Try again</button>
+            </div>
           </div>
           
           <div class="settings-section">
@@ -621,9 +710,27 @@ async function toggleReportPackUse(state: boolean) {
   color: #22c55e;
 }
 
-.link-warn {
+.link-warn,
+.link-done {
   margin-top: 0.6rem;
+}
+.link-warn .settings-desc {
   color: #facc15;
+}
+.link-done .settings-desc {
+  color: #22c55e;
+}
+.link-done.link-warn .settings-desc {
+  color: #facc15;
+}
+.link-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.4rem;
+}
+.link-actions .settings-desc {
+  margin: 0;
 }
 
 .launch-status.is-warn {

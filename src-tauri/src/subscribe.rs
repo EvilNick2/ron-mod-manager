@@ -275,6 +275,11 @@ pub(crate) fn request_cancel(pack_dir: &Path) -> bool {
     }
 }
 
+/// True while any op runs for a pack in mods_dir
+pub(crate) fn any_op_running(mods_dir: &Path) -> bool {
+    running().keys().any(|dir| dir.parent() == Some(mods_dir))
+}
+
 /// The packs in mods_dir with an op of this kind running, by name
 pub(crate) fn running_packs(mods_dir: &Path, kind: OpKind) -> Vec<PackRef> {
     let dirs: Vec<PathBuf> = running()

@@ -576,22 +576,68 @@ fn drive_of(path: &Path) -> Option<String> {
     }
 }
 
+/// Free and total bytes on the drive that holds path
+#[cfg(windows)]
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: wide ends in a null and the out pointers live through the call
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+    (ok != 0).then_some((free, total))
+}
+
+// Only Windows ever copies, so only it needs the space
+#[cfg(unix)]
+fn disk_space(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// A plain file with no other name on disk, so it takes space of its own
+#[cfg(windows)]
+fn is_copy(path: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(file) = fs::File::open(path) else { return false };
+    // SAFETY: the struct is plain data, and the handle stays open through the call
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    ok != 0 && info.nNumberOfLinks == 1
+}
+
+#[cfg(unix)]
+fn is_copy(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.symlink_metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
+}
+
 #[derive(Serialize, Debug)]
 pub struct LinkInfo {
     pub kind: LinkKind,
     pub mods_drive: Option<String>,
     pub game_drive: Option<String>,
+    // Only filled when turning a mod on copies it, to say whether the mods fit on the game drive
+    pub game_free: Option<u64>,
+    pub game_total: Option<u64>,
+    pub mods_size: Option<u64>,
 }
 
 // The last probe, for the folders it was made with
 static LINK_PROBE: std::sync::Mutex<Option<(PathBuf, PathBuf, LinkKind)>> = std::sync::Mutex::new(None);
 
-/// How turning a mod on puts it in the game, probed once per mods and Paks folder pair
+/// How turning a mod on puts it in the game, probed once per mods and Paks folder pair unless recheck
 #[tauri::command]
-pub async fn mods_link_kind(app_handle: AppHandle) -> Result<LinkInfo, String> {
+pub async fn mods_link_kind(app_handle: AppHandle, recheck: Option<bool>) -> Result<LinkInfo, String> {
     let mods_dir = get_mods_dir(&app_handle)?;
     let paks_dir = get_paks_dir(&app_handle)?;
     tauri::async_runtime::spawn_blocking(move || {
+        if recheck == Some(true) {
+            *LINK_PROBE.lock().unwrap() = None;
+        }
         let cached = LINK_PROBE.lock().unwrap().as_ref().filter(|(m, p, _)| *m == mods_dir && *p == paks_dir).map(|(_, _, k)| *k);
         let kind = match cached {
             Some(k) => k,
@@ -601,10 +647,92 @@ pub async fn mods_link_kind(app_handle: AppHandle) -> Result<LinkInfo, String> {
                 k
             }
         };
-        Ok(LinkInfo { kind, mods_drive: drive_of(&mods_dir), game_drive: drive_of(&paks_dir) })
+        let space = if kind == LinkKind::Copy { disk_space(&paks_dir) } else { None };
+        Ok(LinkInfo {
+            kind,
+            mods_drive: drive_of(&mods_dir),
+            game_drive: drive_of(&paks_dir),
+            game_free: space.map(|s| s.0),
+            game_total: space.map(|s| s.1),
+            mods_size: space.map(|_| pack_size(&mods_dir)),
+        })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+// Links src beside dst and renames it over dst, so the game never sees dst missing.
+// False when the new link would only be another copy.
+fn relink_file(src: &Path, dst: &Path) -> Result<bool, String> {
+    let mut name = dst.file_name().unwrap_or_default().to_os_string();
+    name.push(".rmm-relink");
+    let tmp = dst.with_file_name(name);
+    let _ = fs::remove_file(&tmp);
+    let kind = link_file(src, &tmp).map_err(|e| format!("Could not link {}: {}", dst.display(), e))?;
+    if kind == LinkKind::Copy {
+        let _ = fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        if e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32)) {
+            "Close Ready or Not and try again".to_string()
+        } else {
+            format!("Could not replace {}: {}", dst.display(), e)
+        }
+    })?;
+    Ok(true)
+}
+
+/// Turns the game's copies of enabled mods' files into links, once links work. Stops at the first file
+/// that would still be a copy. Returns how many files were relinked.
+pub(crate) fn relink_enabled(mods_dir: &Path, paks_dir: &Path) -> Result<usize, String> {
+    if crate::subscribe::any_op_running(mods_dir) {
+        return Err("A pack is busy, try again when it finishes".to_string());
+    }
+    let mut relinked = 0;
+    for m in scan_dir(mods_dir).into_iter().filter(|m| m.enabled) {
+        let Ok(mod_dir) = resolve_key(mods_dir, &m.id) else { continue };
+        let paks = planned_links(&mod_dir, paks_dir, &m.id).into_iter().map(|(src, dst, _)| (src, dst));
+        let loose = crate::loose::placed_pairs(mods_dir, paks_dir, &m.id, &mod_dir);
+        for (src, dst) in paks.chain(loose) {
+            if !is_copy(&dst) {
+                continue;
+            }
+            if !relink_file(&src, &dst)? {
+                return Ok(relinked);
+            }
+            relinked += 1;
+        }
+    }
+    Ok(relinked)
+}
+
+#[derive(Serialize, Debug)]
+pub struct Relinked {
+    pub files: usize,
+    /// Bytes the game drive gained, where the drive's space can be read
+    pub freed: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn relink_mods(app_handle: AppHandle) -> Result<Relinked, String> {
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let paks_dir = get_paks_dir(&app_handle)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let before = disk_space(&paks_dir);
+        let files = relink_enabled(&mods_dir, &paks_dir)?;
+        let freed = before.zip(disk_space(&paks_dir)).map(|(b, a)| a.0.saturating_sub(b.0));
+        Ok(Relinked { files, freed })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Opens the Windows Settings page with the Developer Mode switch
+#[tauri::command]
+pub fn open_developer_settings() -> Result<(), String> {
+    tauri_plugin_opener::open_url("ms-settings:developers", None::<&str>).map_err(|e| e.to_string())
 }
 
 pub(crate) fn is_deployable(path: &Path) -> bool {
@@ -2819,6 +2947,28 @@ mod tests {
         disable_key(&m, &p, "183").unwrap();
         assert!(!game.join("ReadyOrNot/Content/VO_MOD").exists());
         assert!(p.join("183_a.pak").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn relinking_turns_copies_in_the_game_into_links() {
+        let (m, game, p) = loose_setup("relink", "183");
+        let voice = game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/x.ogg");
+        enable_key(&m, &p, "183").unwrap();
+        // Only Windows can tell its own copy of a game file from the game's, by size
+        let copied = if cfg!(windows) { vec![p.join("183_a.pak"), voice.clone()] } else { vec![p.join("183_a.pak")] };
+        for dst in &copied {
+            let bytes = fs::read(dst).unwrap();
+            fs::remove_file(dst).unwrap();
+            fs::write(dst, bytes).unwrap();
+            assert!(is_copy(dst));
+        }
+        assert_eq!(relink_enabled(&m, &p).unwrap(), copied.len());
+        assert!(copied.iter().all(|d| !is_copy(d)));
+        assert_eq!(fs::read(&voice).unwrap(), b"ogg");
+        assert_eq!(relink_enabled(&m, &p).unwrap(), 0);
+        assert!(names(&p).iter().all(|n| !n.ends_with(".rmm-relink")));
+        disable_key(&m, &p, "183").unwrap();
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD").exists());
     }
 
     #[test]
