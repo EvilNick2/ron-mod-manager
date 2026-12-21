@@ -294,6 +294,12 @@ fn plain_rename(from: &Path, to: &Path) -> std::io::Result<()> {
 struct DeployedLink {
     path: PathBuf,
     size: u64,
+    /// The mod file placed there. None in records from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    src: Option<PathBuf>,
+    /// The placed file's identity on disk, once placed. None for a symlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<(u64, u64)>,
 }
 
 const RECORDS: &str = ".deployed";
@@ -471,9 +477,12 @@ pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path
             }
         }
     }
-    let record = Deployed {
+    let mut record = Deployed {
         key: key.to_string(),
-        links: plan.iter().map(|(src, dst)| DeployedLink { path: dst.clone(), size: fs::metadata(src).map(|m| m.len()).unwrap_or(0) }).collect(),
+        links: plan
+            .iter()
+            .map(|(src, dst)| DeployedLink { path: dst.clone(), size: fs::metadata(src).map(|m| m.len()).unwrap_or(0), src: Some(src.clone()), id: None })
+            .collect(),
         dirs: dirs.clone(),
         replaced,
     };
@@ -498,23 +507,52 @@ pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path
         let _ = undeploy(mods_dir, key);
         return Err(e);
     }
+    // Lets a later check know a hard link or copy as ours even once the mod file is gone
+    for link in &mut record.links {
+        link.id = crate::vfs::file_id(&link.path).map(|f| f.id);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&record) {
+        let _ = fs::write(&path, text);
+    }
     Ok(plan.len())
 }
 
-// A path is removed only while it still is the link this manager made
-#[cfg(unix)]
-fn is_ours(link: &DeployedLink, mods_dir: &Path) -> bool {
-    link.path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
-        && fs::read_link(&link.path).is_ok_and(|t| t.starts_with(mods_dir))
-}
-
-// A symlink is checked as on unix. A hard link or copy cannot be told from a game file, its size is the best check.
-#[cfg(windows)]
+// A path is removed only while it still is the link this manager made. Only Windows places hard links and copies.
 fn is_ours(link: &DeployedLink, mods_dir: &Path) -> bool {
     match fs::symlink_metadata(&link.path) {
         Ok(m) if m.file_type().is_symlink() => fs::read_link(&link.path).is_ok_and(|t| t.starts_with(mods_dir)),
-        Ok(m) => m.is_file() && m.len() == link.size,
-        Err(_) => false,
+        Ok(m) if cfg!(windows) && m.is_file() => placed_file_is_ours(link, m.len()),
+        _ => false,
+    }
+}
+
+// A hard link or copy is ours by the identity recorded when it was placed, else by being a hard link of the
+// mod file or a copy with its bytes, since a game file of the same size is not ours. Records from before
+// the mod file was kept fall back to the size.
+fn placed_file_is_ours(link: &DeployedLink, len: u64) -> bool {
+    let now = crate::vfs::file_id(&link.path).map(|f| f.id);
+    if now.is_some() && now == link.id && len == link.size {
+        return true;
+    }
+    let Some(src) = &link.src else { return link.id.is_none() && len == link.size };
+    if now.is_some() && now == crate::vfs::file_id(src).map(|f| f.id) {
+        return true;
+    }
+    len == link.size && same_bytes(&link.path, src)
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else { return false };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let Ok(n) = fa.read(&mut ba) else { return false };
+        if n == 0 {
+            return fb.read(&mut bb).is_ok_and(|m| m == 0);
+        }
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
     }
 }
 
@@ -1154,6 +1192,41 @@ mod tests {
         recover(&mods);
         assert_eq!(fs::read(&intro).unwrap(), b"game file");
         assert!(!is_deployed(&mods, "50"));
+    }
+
+    #[test]
+    fn a_placed_file_is_ours_by_identity_or_bytes_and_a_game_file_of_its_size_is_not() {
+        let dir = scratch("ours");
+        let src = dir.join("mod.bk2");
+        fs::write(&src, b"mod movie").unwrap();
+        let link = |path: &Path, src: Option<&Path>, id: Option<(u64, u64)>| DeployedLink {
+            path: path.to_path_buf(),
+            size: 9,
+            src: src.map(Path::to_path_buf),
+            id,
+        };
+
+        let game = dir.join("game.bk2");
+        fs::write(&game, b"game file").unwrap();
+        assert!(!placed_file_is_ours(&link(&game, Some(&src), None), 9));
+
+        let copy = dir.join("copy.bk2");
+        fs::copy(&src, &copy).unwrap();
+        assert!(placed_file_is_ours(&link(&copy, Some(&src), None), 9));
+
+        let hard = dir.join("hard.bk2");
+        fs::hard_link(&src, &hard).unwrap();
+        assert!(placed_file_is_ours(&link(&hard, Some(&src), None), 9));
+
+        // The recorded identity holds once the mod file is gone
+        let id = crate::vfs::file_id(&copy).map(|f| f.id);
+        fs::remove_file(&hard).unwrap();
+        fs::remove_file(&src).unwrap();
+        assert!(placed_file_is_ours(&link(&copy, Some(&src), id), 9));
+        assert!(!placed_file_is_ours(&link(&game, Some(&src), id), 9));
+
+        // Records from before the mod file was kept go by size
+        assert!(placed_file_is_ours(&link(&game, None, None), 9));
     }
 
     #[test]
