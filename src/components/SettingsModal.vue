@@ -2,9 +2,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { store } from "../store";
 import { refreshMods, loadServers, signInServer, signOutServer, hostOf, checkPackUpdates, acceptInvite, formatSize } from "../packActions";
-import { showAlert, showConfirm } from "../dialogs";
+import { showAlert, showChoice, showConfirm } from "../dialogs";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import { X, Globe, Crosshair, Info } from 'lucide-vue-next';
 
 const activeTab = ref("Global");
@@ -190,9 +191,17 @@ const roomOnGameDrive = computed(() => {
   return info.game_free - info.mods_size >= 0.15 * info.game_total;
 });
 
+// Where a move to the game drive puts the mods, when they fit there
+const moveTarget = computed(() => {
+  const info = linkInfo.value;
+  if (!info?.game_drive || !info.mods_drive || info.game_drive === info.mods_drive || !roomOnGameDrive.value) return "";
+  return `${info.game_drive}\\RoN Mod Manager`;
+});
+
 const devModeNote = computed(() => {
   const keep = linkInfo.value?.mods_drive ? ` and keep them on ${linkInfo.value.mods_drive}` : "";
-  return `Turn on Developer Mode to link them instead${keep}. Developer Mode is a Windows setting that also lets apps from outside the Store install. Its switch is under For developers.`;
+  const lead = moveTarget.value ? `Or turn on Developer Mode to link them${keep}.` : `Turn on Developer Mode to link them instead${keep}.`;
+  return `${lead} Developer Mode is a Windows setting that also lets apps from outside the Store install. Its switch is under For developers.`;
 });
 
 const tooFullNote = computed(() => {
@@ -264,19 +273,66 @@ async function openGamePath() {
 async function pickStorageFolder() {
   try {
     const folder: string | null = await invoke("pick_storage_folder");
-    if (folder) {
-      store.modStoragePathStore = folder;
-      const config: any = await invoke("load_config");
-      config.mod_storage_path = folder;
-      await invoke("save_config", { config });
-      
-      await refreshMods();
-      await loadLinkInfo();
+    if (!folder || folder === (store.modStoragePathStore || store.defaultModStoragePath)) return;
+    if (store.mods.length > 0) {
+      const choice = await showChoice(
+        `Move your mods to ${folder}, or start with an empty folder there? Starting empty turns off the mods that are on now.`,
+        [
+          { label: "Move my mods", value: "move" },
+          { label: "Start empty", value: "empty" },
+        ],
+        { title: "Change mods folder" },
+      );
+      if (choice === "move") return moveModsTo(folder, false);
+      if (choice !== "empty") return;
+      await invoke("toggle_all_mods", { enable: false });
     }
+    store.modStoragePathStore = folder;
+    const config: any = await invoke("load_config");
+    config.mod_storage_path = folder;
+    await invoke("save_config", { config });
+    await refreshMods();
+    await loadLinkInfo();
   } catch (e) {
-    console.error("Storage Folder picker failed", e);
+    await showAlert("Could not change the mods folder: " + e);
   }
 }
+
+// Set while the mods folder moves, with the bytes copied so far when it is copied
+const moving = ref<{ done: number; total: number } | null>(null);
+
+async function moveModsTo(base: string, ask = true) {
+  if (ask) {
+    const size = linkInfo.value?.mods_size;
+    const what = size ? `your mods folder (${formatSize(size)})` : "your mods folder";
+    const ok = await showConfirm(
+      `Move ${what} to ${base}? Mods that are on are taken out of the game while they move and put back after.`,
+      { title: "Move mods", confirmLabel: "Move" },
+    );
+    if (!ok) return;
+  }
+  moving.value = { done: 0, total: 0 };
+  const stop = await listen<{ done: number; total: number }>("mods-move-progress", (e) => {
+    moving.value = e.payload;
+  });
+  try {
+    const notes = await invoke<string[]>("move_mods_folder", { newBase: base });
+    store.modStoragePathStore = base;
+    if (notes.length) await showAlert(notes.join("\n"), "Mods moved");
+  } catch (e) {
+    await showAlert(String(e), "Mods not moved");
+  } finally {
+    stop();
+    moving.value = null;
+    await refreshMods();
+    await loadLinkInfo();
+  }
+}
+
+const movePercent = computed(() => {
+  const m = moving.value;
+  return m && m.total > 0 ? Math.round((m.done / m.total) * 100) : 0;
+});
 
 async function saveGameConfig() {
   try {
@@ -363,11 +419,22 @@ async function toggleReportPackUse(state: boolean) {
             <h3>Local Mod Storage Location <Info :size="14" color="#3b82f6" class="info-icon" /></h3>
             <p class="settings-desc">Select the master folder where mods are saved. A `ReadyOrNot` child folder is generated here automatically.</p>
             <div class="path-picker-row">
-              <button class="action-btn" @click="pickStorageFolder">Change</button>
+              <button class="action-btn" :disabled="!!moving" @click="pickStorageFolder">Change</button>
               <input type="text" readonly :value="store.modStoragePathStore || store.defaultModStoragePath" placeholder="Default System Storage..." class="path-input" />
             </div>
-            <div v-if="copyNote" class="link-warn">
+            <div v-if="moving" class="move-progress">
+              <p class="settings-desc">Moving your mods{{ moving.total ? ` (${movePercent}%)` : "" }}...</p>
+              <div class="move-track"><div class="move-fill" :style="{ width: movePercent + '%' }"></div></div>
+              <button class="action-btn" @click="invoke('cancel_mods_move')">Cancel</button>
+            </div>
+            <div v-else-if="copyNote" class="link-warn">
               <p class="settings-desc">{{ copyNote }}</p>
+              <template v-if="moveTarget">
+                <p class="settings-desc">Move your mods to {{ moveTarget }} to link them there.</p>
+                <div class="link-actions">
+                  <button class="action-btn" @click="moveModsTo(moveTarget)">Move mods to {{ linkInfo?.game_drive }}</button>
+                </div>
+              </template>
               <p class="settings-desc">{{ devModeNote }}</p>
               <p v-if="tooFullNote" class="settings-desc">{{ tooFullNote }}</p>
               <div class="link-actions">
@@ -713,6 +780,15 @@ async function toggleReportPackUse(state: boolean) {
 .link-warn,
 .link-done {
   margin-top: 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+.link-warn .settings-desc,
+.link-done .settings-desc,
+.move-progress .settings-desc {
+  margin: 0;
 }
 .link-warn .settings-desc {
   color: #facc15;
@@ -723,14 +799,29 @@ async function toggleReportPackUse(state: boolean) {
 .link-done.link-warn .settings-desc {
   color: #facc15;
 }
+.move-progress {
+  margin-top: 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+.move-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.move-fill {
+  height: 100%;
+  background: var(--accent-primary);
+  transition: width 0.2s;
+}
 .link-actions {
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  margin-top: 0.4rem;
-}
-.link-actions .settings-desc {
-  margin: 0;
 }
 
 .launch-status.is-warn {

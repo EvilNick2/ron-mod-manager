@@ -8,6 +8,7 @@ mod launch;
 mod launch_opts;
 mod loose;
 mod manage;
+mod move_mods;
 mod packs;
 mod publish;
 mod server;
@@ -48,6 +49,9 @@ pub fn run() {
             // Runs before the window loads, so before the first scan and before any op can stage
             // Listed now, removed off the main thread so a large leftover does not delay the window
             if let Some(mods_dir) = vfs::get_mods_dir(app.handle()).ok().filter(|_| !launch_busy) {
+                if let Ok(dir) = config::app_dir(app.handle()) {
+                    move_mods::recover(&dir.join(move_mods::MARKER), &mods_dir, vfs::get_paks_dir(app.handle()).ok().as_deref());
+                }
                 let rolled_back = loose::recover(&mods_dir);
                 if rolled_back > 0 {
                     eprintln!("[LOOSE] Rolled back {} game files of an enable that did not finish", rolled_back);
@@ -140,6 +144,8 @@ pub fn run() {
             vfs::mods_link_kind,
             vfs::relink_mods,
             vfs::open_developer_settings,
+            move_mods::move_mods_folder,
+            move_mods::cancel_mods_move,
             vfs::refresh_installed_mod_updates,
             vfs::install_mod_archive,
             vfs::set_mod_file,

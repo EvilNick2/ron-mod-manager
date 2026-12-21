@@ -569,7 +569,7 @@ pub(crate) fn probe_link_kind(mods_dir: &Path, paks_dir: &Path) -> Result<LinkKi
 }
 
 /// The drive a path is on, such as "C:". None where paths have no drive.
-fn drive_of(path: &Path) -> Option<String> {
+pub(crate) fn drive_of(path: &Path) -> Option<String> {
     match path.components().next()? {
         std::path::Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_uppercase()),
         _ => None,
@@ -578,7 +578,7 @@ fn drive_of(path: &Path) -> Option<String> {
 
 /// Free and total bytes on the drive that holds path
 #[cfg(windows)]
-fn disk_space(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn disk_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
@@ -590,29 +590,41 @@ fn disk_space(path: &Path) -> Option<(u64, u64)> {
 
 // Only Windows ever copies, so only it needs the space
 #[cfg(unix)]
-fn disk_space(_path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn disk_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
-/// A plain file with no other name on disk, so it takes space of its own
+/// Which file on disk a plain file is, and how many names it has. None for symlinks and folders.
+pub(crate) struct FileId {
+    pub id: (u64, u64),
+    pub links: u64,
+}
+
 #[cfg(windows)]
-fn is_copy(path: &Path) -> bool {
+pub(crate) fn file_id(path: &Path) -> Option<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return false;
+        return None;
     }
-    let Ok(file) = fs::File::open(path) else { return false };
+    let file = fs::File::open(path).ok()?;
     // SAFETY: the struct is plain data, and the handle stays open through the call
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    ok != 0 && info.nNumberOfLinks == 1
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    (ok != 0).then_some(FileId { id: (info.dwVolumeSerialNumber as u64, index), links: info.nNumberOfLinks as u64 })
 }
 
 #[cfg(unix)]
-fn is_copy(path: &Path) -> bool {
+pub(crate) fn file_id(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
-    path.symlink_metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
+    let m = path.symlink_metadata().ok().filter(|m| m.is_file())?;
+    Some(FileId { id: (m.dev(), m.ino()), links: m.nlink() })
+}
+
+/// A plain file with no other name on disk, so it takes space of its own
+fn is_copy(path: &Path) -> bool {
+    file_id(path).is_some_and(|f| f.links == 1)
 }
 
 #[derive(Serialize, Debug)]
