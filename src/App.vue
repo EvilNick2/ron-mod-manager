@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { store, type PackProgress, type CloseBlocked } from "./store";
 import { loadServers, checkPackUpdates, hasVisibleOps, refreshMods } from "./packActions";
+import { showConfirm } from "./dialogs";
 
 import Sidebar from "./components/Sidebar.vue";
 import ModGrid from "./components/ModGrid.vue";
@@ -19,6 +20,27 @@ import ServerAdminModal from "./components/ServerAdminModal.vue";
 import PackChangelogModal from "./components/PackChangelogModal.vue";
 
 const isDragging = ref(false);
+
+// First setup: with the game on another drive and no links across drives, offer to keep the mods beside it
+async function offerGameDrive() {
+  try {
+    const base = await invoke<string | null>("suggest_mods_base");
+    if (!base) return;
+    const drive = base.slice(0, 2);
+    const yes = await showConfirm(
+      `Ready or Not is on ${drive}. Keep your mods on ${drive} too, in ${base}? Turning a mod on then links it into the game. With the mods on another drive, each mod is copied into the game and takes its space twice.`,
+      { title: "Where to keep your mods", confirmLabel: `Use ${drive}`, cancelLabel: "Keep the default" },
+    );
+    await invoke("answer_mods_base", { base: yes ? base : null });
+    if (yes) {
+      store.modStoragePathStore = base;
+      await refreshMods();
+    }
+  } catch (e) {
+    console.warn("Could not offer the game drive for mods:", e);
+  }
+}
+
 onMounted(async () => {
   // A late event for an operation that already settled must not bring its line back
   listen<PackProgress>("pack-progress", (e) => {
@@ -79,6 +101,7 @@ onMounted(async () => {
   } catch (error) {
     console.error("Failed to load config on startup:", error);
   }
+  await offerGameDrive();
 
   await loadServers();
   checkPackUpdates();

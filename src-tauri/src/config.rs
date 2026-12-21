@@ -23,6 +23,9 @@ pub struct AppConfig {
     /// What the update check on game start does when it finds an update: "ask" (None), "always" or "never"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_update_choice: Option<String>,
+    /// Set once first setup has offered to keep the mods on the game's drive
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mods_base_asked: Option<bool>,
 }
 
 /// Debug builds (`tauri dev`) get their own folder so they never touch the installed app's config, mods or Paks links

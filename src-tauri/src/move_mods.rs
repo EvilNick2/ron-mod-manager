@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::vfs::{file_id, get_mods_dir, get_paks_dir, link_missing, pack_size, scan_dir, unlink_mod};
+use crate::vfs::{file_id, get_mods_dir, get_paks_dir, link_missing, pack_size, scan_dir, unlink_mod, LinkKind};
 
 static MOVING: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -324,6 +324,55 @@ pub fn cancel_mods_move() {
     CANCEL.store(true, Ordering::Relaxed);
 }
 
+// What a new user's mods are assumed to grow to when deciding whether the game drive has room
+const WORST_CASE_MODS: u64 = 10_000_000_000;
+
+/// Where to keep the mods instead, for a new user whose mods would be copied into a game on another
+/// drive, when that drive keeps 15% free with the worst case of mods on it
+fn suggest(mods_drive: Option<&str>, game_drive: Option<&str>, has_mods: bool, kind: LinkKind, space: Option<(u64, u64)>) -> Option<String> {
+    let game = game_drive?;
+    if kind != LinkKind::Copy || has_mods || mods_drive == Some(game) {
+        return None;
+    }
+    let (free, total) = space?;
+    let left = free.checked_sub(WORST_CASE_MODS)?;
+    (left as f64 >= 0.15 * total as f64).then(|| format!("{}\\RoN Mod Manager", game))
+}
+
+/// The folder first setup offers for the mods, or None when there is nothing to offer or it was asked before
+#[tauri::command]
+pub async fn suggest_mods_base(app_handle: AppHandle) -> Result<Option<String>, String> {
+    let config = crate::config::load_config(app_handle.clone())?;
+    if config.mod_storage_path.is_some() || config.mods_base_asked == Some(true) || config.game_path.is_none() {
+        return Ok(None);
+    }
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let paks_dir = get_paks_dir(&app_handle)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(kind) = crate::vfs::probe_link_kind(&mods_dir, &paks_dir) else { return None };
+        suggest(
+            crate::vfs::drive_of(&mods_dir).as_deref(),
+            crate::vfs::drive_of(&paks_dir).as_deref(),
+            !scan_dir(&mods_dir).is_empty(),
+            kind,
+            crate::vfs::disk_space(&paks_dir),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Records the answer to the first setup offer, keeping the mods in base when one is given
+#[tauri::command]
+pub fn answer_mods_base(app_handle: AppHandle, base: Option<String>) -> Result<(), String> {
+    let mut config = crate::config::load_config(app_handle.clone())?;
+    config.mods_base_asked = Some(true);
+    if base.is_some() {
+        config.mod_storage_path = base;
+    }
+    crate::config::save_config(app_handle, config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +478,23 @@ mod tests {
         recover(&marker, &new, Some(&paks));
         assert!(!old.exists() && !marker.exists());
         assert!(fs::read_link(paks.join("183_x.pak")).unwrap().starts_with(&new));
+    }
+
+    #[test]
+    fn first_setup_offers_the_game_drive_only_when_it_helps_and_fits() {
+        const GB: u64 = 1_000_000_000;
+        let roomy = Some((50 * GB, 100 * GB));
+        let offer = |mods, game, has, kind, space| suggest(mods, game, has, kind, space);
+        assert_eq!(offer(Some("C:"), Some("D:"), false, LinkKind::Copy, roomy).as_deref(), Some("D:\\RoN Mod Manager"));
+        assert_eq!(offer(Some("C:"), Some("D:"), false, LinkKind::Symlink, roomy), None);
+        assert_eq!(offer(Some("C:"), Some("D:"), true, LinkKind::Copy, roomy), None);
+        assert_eq!(offer(Some("D:"), Some("D:"), false, LinkKind::Copy, roomy), None);
+        assert_eq!(offer(None, None, false, LinkKind::Copy, roomy), None);
+        // 25 GB free on 100 GB keeps exactly 15 GB, 24 GB does not
+        assert!(offer(Some("C:"), Some("D:"), false, LinkKind::Copy, Some((25 * GB, 100 * GB))).is_some());
+        assert_eq!(offer(Some("C:"), Some("D:"), false, LinkKind::Copy, Some((24 * GB, 100 * GB))), None);
+        assert_eq!(offer(Some("C:"), Some("D:"), false, LinkKind::Copy, Some((5 * GB, 100 * GB))), None);
+        assert_eq!(offer(Some("C:"), Some("D:"), false, LinkKind::Copy, None), None);
     }
 
     #[test]

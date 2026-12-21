@@ -146,6 +146,8 @@ pub fn run() {
             vfs::open_developer_settings,
             move_mods::move_mods_folder,
             move_mods::cancel_mods_move,
+            move_mods::suggest_mods_base,
+            move_mods::answer_mods_base,
             vfs::refresh_installed_mod_updates,
             vfs::install_mod_archive,
             vfs::set_mod_file,
