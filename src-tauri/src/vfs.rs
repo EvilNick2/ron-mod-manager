@@ -526,17 +526,85 @@ pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: Str
     Ok(())
 }
 
+/// How a mod file is put in the game
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    Symlink,
+    // Only Windows falls back to these
+    #[cfg_attr(unix, allow(dead_code))]
+    HardLink,
+    #[cfg_attr(unix, allow(dead_code))]
+    Copy,
+}
+
 #[cfg(unix)]
-pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(src, dst)
+fn link_file(src: &Path, dst: &Path) -> std::io::Result<LinkKind> {
+    std::os::unix::fs::symlink(src, dst).map(|_| LinkKind::Symlink)
 }
 
 // A symlink needs Developer Mode or admin rights. A hard link needs both on one drive. A copy always works.
 #[cfg(windows)]
-pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn link_file(src: &Path, dst: &Path) -> std::io::Result<LinkKind> {
     std::os::windows::fs::symlink_file(src, dst)
-        .or_else(|_| std::fs::hard_link(src, dst))
-        .or_else(|_| std::fs::copy(src, dst).map(|_| ()))
+        .map(|_| LinkKind::Symlink)
+        .or_else(|_| std::fs::hard_link(src, dst).map(|_| LinkKind::HardLink))
+        .or_else(|_| std::fs::copy(src, dst).map(|_| LinkKind::Copy))
+}
+
+pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+    link_file(src, dst).map(|_| ())
+}
+
+/// The kind of link turning a mod on makes, found by making one into Paks and removing it
+pub(crate) fn probe_link_kind(mods_dir: &Path, paks_dir: &Path) -> Result<LinkKind, String> {
+    let src = mods_dir.join(".link-probe");
+    let dst = paks_dir.join(".rmm-link-probe");
+    fs::write(&src, b"probe").map_err(|e| format!("Could not write to the mods folder: {}", e))?;
+    let _ = fs::remove_file(&dst);
+    let kind = link_file(&src, &dst).map_err(|e| format!("Could not link into Paks: {}", e));
+    let _ = fs::remove_file(&dst);
+    let _ = fs::remove_file(&src);
+    kind
+}
+
+/// The drive a path is on, such as "C:". None where paths have no drive.
+fn drive_of(path: &Path) -> Option<String> {
+    match path.components().next()? {
+        std::path::Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_uppercase()),
+        _ => None,
+    }
+}
+
+#[derive(Serialize, Debug)]
+pub struct LinkInfo {
+    pub kind: LinkKind,
+    pub mods_drive: Option<String>,
+    pub game_drive: Option<String>,
+}
+
+// The last probe, for the folders it was made with
+static LINK_PROBE: std::sync::Mutex<Option<(PathBuf, PathBuf, LinkKind)>> = std::sync::Mutex::new(None);
+
+/// How turning a mod on puts it in the game, probed once per mods and Paks folder pair
+#[tauri::command]
+pub async fn mods_link_kind(app_handle: AppHandle) -> Result<LinkInfo, String> {
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let paks_dir = get_paks_dir(&app_handle)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let cached = LINK_PROBE.lock().unwrap().as_ref().filter(|(m, p, _)| *m == mods_dir && *p == paks_dir).map(|(_, _, k)| *k);
+        let kind = match cached {
+            Some(k) => k,
+            None => {
+                let k = probe_link_kind(&mods_dir, &paks_dir)?;
+                *LINK_PROBE.lock().unwrap() = Some((mods_dir.clone(), paks_dir.clone(), k));
+                k
+            }
+        };
+        Ok(LinkInfo { kind, mods_drive: drive_of(&mods_dir), game_drive: drive_of(&paks_dir) })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub(crate) fn is_deployable(path: &Path) -> bool {
@@ -2846,6 +2914,17 @@ mod tests {
         assert!(!entry_present(&p.join("7_b.pak")));
         assert!(entry_present(&p.join("5543_a.pak")));
         assert!(entry_present(&p.join("5543_c.pak")));
+    }
+
+    #[test]
+    fn the_link_probe_leaves_nothing_behind() {
+        let m = scratch("probe-mods");
+        let p = scratch("probe-paks");
+        let kind = probe_link_kind(&m, &p).unwrap();
+        if cfg!(unix) {
+            assert_eq!(kind, LinkKind::Symlink);
+        }
+        assert!(names(&m).is_empty() && names(&p).is_empty());
     }
 
     #[cfg(windows)]

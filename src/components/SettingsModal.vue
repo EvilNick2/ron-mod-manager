@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { store } from "../store";
 import { refreshMods, loadServers, signInServer, signOutServer, hostOf, checkPackUpdates, acceptInvite, formatSize } from "../packActions";
 import { showAlert, showConfirm } from "../dialogs";
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { X, Globe, Crosshair, Info } from 'lucide-vue-next';
 
 const activeTab = ref("Global");
@@ -115,8 +115,30 @@ async function restoreAllGameFiles() {
   }
 }
 
+// Matches vfs::LinkInfo
+const linkInfo = ref<{ kind: "symlink" | "hard_link" | "copy"; mods_drive: string | null; game_drive: string | null } | null>(null);
+
+async function loadLinkInfo() {
+  try {
+    linkInfo.value = await invoke("mods_link_kind");
+  } catch (e) {
+    linkInfo.value = null;
+    console.error("Could not check how mods are linked:", e);
+  }
+}
+
+const copyNote = computed(() => {
+  const info = linkInfo.value;
+  if (!info || info.kind !== "copy") return "";
+  if (info.mods_drive && info.game_drive && info.mods_drive !== info.game_drive) {
+    return `Your mods are on ${info.mods_drive} and the game is on ${info.game_drive}, so turning a mod on copies it. Choose a mods folder on ${info.game_drive} to link them instead.`;
+  }
+  return "The game's drive cannot link files, so turning a mod on copies it.";
+});
+
 onMounted(async () => {
   loadServers();
+  loadLinkInfo();
   loadBackups();
   loadLaunchStatus();
   try {
@@ -176,6 +198,7 @@ async function pickStorageFolder() {
       await invoke("save_config", { config });
       
       await refreshMods();
+      await loadLinkInfo();
     }
   } catch (e) {
     console.error("Storage Folder picker failed", e);
@@ -192,6 +215,7 @@ async function saveGameConfig() {
     config.launch_options = pendingLaunchOptions.value;
     
     await invoke("save_config", { config });
+    await loadLinkInfo();
   } catch (e) {
     console.error("Failed to save game config", e);
   }
@@ -269,6 +293,7 @@ async function toggleReportPackUse(state: boolean) {
               <button class="action-btn" @click="pickStorageFolder">Change</button>
               <input type="text" readonly :value="store.modStoragePathStore || store.defaultModStoragePath" placeholder="Default System Storage..." class="path-input" />
             </div>
+            <p v-if="copyNote" class="settings-desc link-warn">{{ copyNote }}</p>
           </div>
           
           <div class="settings-section">
@@ -594,6 +619,11 @@ async function toggleReportPackUse(state: boolean) {
 
 .launch-status.is-ok {
   color: #22c55e;
+}
+
+.link-warn {
+  margin-top: 0.6rem;
+  color: #facc15;
 }
 
 .launch-status.is-warn {

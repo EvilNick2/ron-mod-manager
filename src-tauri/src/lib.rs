@@ -137,6 +137,7 @@ pub fn run() {
             api::fetch_latest_mods,
             api::search_nexus_mods,
             vfs::scan_local_mods,
+            vfs::mods_link_kind,
             vfs::refresh_installed_mod_updates,
             vfs::install_mod_archive,
             vfs::set_mod_file,
