@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { onMounted, onUnmounted, ref } from "vue";
 import LaunchPrompt from "./components/LaunchPrompt.vue";
+import { startGamepadNav } from "./gamepad";
 
 // Set when the main app opened this window, which then answers the waiting launch instead of starting the game
 const props = defineProps<{ requestId?: number }>();
@@ -35,11 +36,19 @@ async function fit() {
   }
 }
 
+let stopPad: (() => void) | undefined;
+
 onMounted(() => {
   observer = new ResizeObserver(() => fit());
-  if (body.value) observer.observe(body.value);
+  if (body.value) {
+    observer.observe(body.value);
+    stopPad = startGamepadNav(body.value);
+  }
 });
-onUnmounted(() => observer?.disconnect());
+onUnmounted(() => {
+  observer?.disconnect();
+  stopPad?.();
+});
 </script>
 
 <template>

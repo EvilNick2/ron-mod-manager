@@ -332,7 +332,10 @@ onUnmounted(() => {
 }
 
 .lp-primary:focus-visible,
-.lp-secondary:focus-visible {
+.lp-secondary:focus-visible,
+:global(body[data-pad]) .lp-primary:focus,
+:global(body[data-pad]) .lp-secondary:focus,
+:global(body[data-pad]) .lp-check input:focus {
   outline: 2px solid var(--text-main);
   outline-offset: 2px;
 }
