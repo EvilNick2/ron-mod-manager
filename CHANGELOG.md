@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.9.0](https://github.com/EvilNick2/ron-mod-manager/compare/v0.8.1...v0.9.0) (2026-12-22)
+
+
+### Features
+
+* **launch:** check for pack and fork updates before the game starts ([0705aff](https://github.com/EvilNick2/ron-mod-manager/commit/0705aff510942314a59d03b47df1fed0667f472d))
+* **launch:** find and write the game's Steam launch options ([f84ee24](https://github.com/EvilNick2/ron-mod-manager/commit/f84ee243913448b9df0b33bca2cac5a44aae7ac6))
+* **launch:** let a controller pick buttons in the launch window ([8a92258](https://github.com/EvilNick2/ron-mod-manager/commit/8a9225896ff9d4a2dff65d1ec991b5509cbc1a4b))
+* **launch:** wrap and unwrap Steam launch options ([008b308](https://github.com/EvilNick2/ron-mod-manager/commit/008b308f3585b96a7b965d7195d7c3dc15171f69))
+* **loose:** find mods that place the same game files ([fc2068e](https://github.com/EvilNick2/ron-mod-manager/commit/fc2068ea9c8d6f7879fd1a9ad8a1520b8f8ffe79))
+* **mods:** link mods into the game with a symlink on Windows when allowed ([585e36c](https://github.com/EvilNick2/ron-mod-manager/commit/585e36cb5cf6413f655824eacf85a62e7418f12e))
+* **mods:** move the mods folder to the game drive ([a55f55a](https://github.com/EvilNick2/ron-mod-manager/commit/a55f55acb79f36c3351740f34829f7264c2a7780))
+* **mods:** relink enabled mods once links work again ([81483b2](https://github.com/EvilNick2/ron-mod-manager/commit/81483b235b013dc6e7805dca3fb7f4b1e33a435d))
+* **mods:** suggest the game drive for mods at first setup ([a320035](https://github.com/EvilNick2/ron-mod-manager/commit/a320035378f0ddca30038b56da82ab9a0e96d63f))
+* **packs:** compare a fork with its source ([a74dba5](https://github.com/EvilNick2/ron-mod-manager/commit/a74dba5d04f94ce16e6338fa2644ce9e9060ef95))
+* **packs:** flag fork sync rows that clash with your mods ([8714a4e](https://github.com/EvilNick2/ron-mod-manager/commit/8714a4edeb2176aa6a13cb98bf500ae7e41fe967))
+* **packs:** remember which pack a fork came from ([2f9db0b](https://github.com/EvilNick2/ron-mod-manager/commit/2f9db0bbe4b985a96279102f9071e4cb145a360c))
+* **packs:** sync a fork from its source ([8363268](https://github.com/EvilNick2/ron-mod-manager/commit/836326899d304476fcd1b8819681777e45e91fb9))
+* **ui:** say when the game drive makes turning mods on copy them ([15b29ce](https://github.com/EvilNick2/ron-mod-manager/commit/15b29ce56ce4f5f34280c531d937ed5a696c4cc7))
+* **ui:** show and run fork syncs ([34703f2](https://github.com/EvilNick2/ron-mod-manager/commit/34703f296ca00e383e8002402e2244e6d6a2c0f4))
+* **ui:** toggle the pack update check on game start ([5130177](https://github.com/EvilNick2/ron-mod-manager/commit/513017735c76eea5f8d10104ed417263688e250d))
+* **ui:** warn when game files clash with another mod ([502b2b1](https://github.com/EvilNick2/ron-mod-manager/commit/502b2b199333ff3894eabf73ce6a47f267fe8e68))
+
+
+### Bug Fixes
+
+* **config:** retry saving and loading while Windows has the file open ([9b33f11](https://github.com/EvilNick2/ron-mod-manager/commit/9b33f113af7d4890a98cda6b56640cccc43c7ccf))
+* **launch:** size the launch window to its content ([ba407e3](https://github.com/EvilNick2/ron-mod-manager/commit/ba407e3c09452d7688b94fcb81cb8f9600377cc1))
+* **loose:** tell placed game files apart by identity on Windows ([481b603](https://github.com/EvilNick2/ron-mod-manager/commit/481b6034c884330c46805cb955b1a5fbd64b38c2))
+
 ## [0.8.1](https://github.com/EvilNick2/ron-mod-manager/compare/v0.8.0...v0.8.1) (2026-12-07)
 
 
