@@ -45,6 +45,9 @@ Some mods place files in the game folder outside `Paks`, and the manager backs u
 Before you uninstall the manager or delete its mods folder, open **Settings, Game Settings** and press **Restore all game files**.
 Otherwise the backups go with the mods folder and the game stays modded until you verify its files in Steam.
 
+If you turned on **Check for pack updates when the game starts**, set it to **Don't check** in the same place first.
+That setting puts the manager in the game's Steam launch options, and once the manager is gone Steam cannot start the game until you remove it from the game's Properties in Steam.
+
 ## :dart: About ##
 
 A modern, high-performance mod manager for **Ready or Not**. Built with Tauri and Vue, it provides a seamless experience for installing, enabling, and managing your local mods, alongside deep integration with Nexus Mods for online browsing. It uses a virtualized symlink system to enable/disable mods instantly without moving gigabytes of data.

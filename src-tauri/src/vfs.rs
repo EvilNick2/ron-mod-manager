@@ -526,14 +526,225 @@ pub async fn install_mod_archive(app_handle: tauri::AppHandle, archive_path: Str
     Ok(())
 }
 
+/// How a mod file is put in the game
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    Symlink,
+    // Only Windows falls back to these
+    #[cfg_attr(unix, allow(dead_code))]
+    HardLink,
+    #[cfg_attr(unix, allow(dead_code))]
+    Copy,
+}
+
 #[cfg(unix)]
+fn link_file(src: &Path, dst: &Path) -> std::io::Result<LinkKind> {
+    std::os::unix::fs::symlink(src, dst).map(|_| LinkKind::Symlink)
+}
+
+// A symlink needs Developer Mode or admin rights. A hard link needs both on one drive. A copy always works.
+#[cfg(windows)]
+fn link_file(src: &Path, dst: &Path) -> std::io::Result<LinkKind> {
+    std::os::windows::fs::symlink_file(src, dst)
+        .map(|_| LinkKind::Symlink)
+        .or_else(|_| std::fs::hard_link(src, dst).map(|_| LinkKind::HardLink))
+        .or_else(|_| std::fs::copy(src, dst).map(|_| LinkKind::Copy))
+}
+
 pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(src, dst)
+    link_file(src, dst).map(|_| ())
+}
+
+/// The kind of link turning a mod on makes, found by making one into Paks and removing it
+pub(crate) fn probe_link_kind(mods_dir: &Path, paks_dir: &Path) -> Result<LinkKind, String> {
+    let src = mods_dir.join(".link-probe");
+    let dst = paks_dir.join(".rmm-link-probe");
+    fs::write(&src, b"probe").map_err(|e| format!("Could not write to the mods folder: {}", e))?;
+    let _ = fs::remove_file(&dst);
+    let kind = link_file(&src, &dst).map_err(|e| format!("Could not link into Paks: {}", e));
+    let _ = fs::remove_file(&dst);
+    let _ = fs::remove_file(&src);
+    kind
+}
+
+/// The drive a path is on, such as "C:". None where paths have no drive.
+pub(crate) fn drive_of(path: &Path) -> Option<String> {
+    match path.components().next()? {
+        std::path::Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_uppercase()),
+        _ => None,
+    }
+}
+
+/// Free and total bytes on the drive that holds path
+#[cfg(windows)]
+pub(crate) fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: wide ends in a null and the out pointers live through the call
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+    (ok != 0).then_some((free, total))
+}
+
+// Only Windows ever copies, so only it needs the space
+#[cfg(unix)]
+pub(crate) fn disk_space(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// Which file on disk a plain file is, and how many names it has. None for symlinks and folders.
+pub(crate) struct FileId {
+    pub id: (u64, u64),
+    pub links: u64,
 }
 
 #[cfg(windows)]
-pub(crate) fn create_link(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
+pub(crate) fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    // SAFETY: the struct is plain data, and the handle stays open through the call
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    (ok != 0).then_some(FileId { id: (info.dwVolumeSerialNumber as u64, index), links: info.nNumberOfLinks as u64 })
+}
+
+#[cfg(unix)]
+pub(crate) fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = path.symlink_metadata().ok().filter(|m| m.is_file())?;
+    Some(FileId { id: (m.dev(), m.ino()), links: m.nlink() })
+}
+
+/// A plain file with no other name on disk, so it takes space of its own
+fn is_copy(path: &Path) -> bool {
+    file_id(path).is_some_and(|f| f.links == 1)
+}
+
+#[derive(Serialize, Debug)]
+pub struct LinkInfo {
+    pub kind: LinkKind,
+    pub mods_drive: Option<String>,
+    pub game_drive: Option<String>,
+    // Only filled when turning a mod on copies it, to say whether the mods fit on the game drive
+    pub game_free: Option<u64>,
+    pub game_total: Option<u64>,
+    pub mods_size: Option<u64>,
+}
+
+// The last probe, for the folders it was made with
+static LINK_PROBE: std::sync::Mutex<Option<(PathBuf, PathBuf, LinkKind)>> = std::sync::Mutex::new(None);
+
+/// How turning a mod on puts it in the game, probed once per mods and Paks folder pair unless recheck
+#[tauri::command]
+pub async fn mods_link_kind(app_handle: AppHandle, recheck: Option<bool>) -> Result<LinkInfo, String> {
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let paks_dir = get_paks_dir(&app_handle)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if recheck == Some(true) {
+            *LINK_PROBE.lock().unwrap() = None;
+        }
+        let cached = LINK_PROBE.lock().unwrap().as_ref().filter(|(m, p, _)| *m == mods_dir && *p == paks_dir).map(|(_, _, k)| *k);
+        let kind = match cached {
+            Some(k) => k,
+            None => {
+                let k = probe_link_kind(&mods_dir, &paks_dir)?;
+                *LINK_PROBE.lock().unwrap() = Some((mods_dir.clone(), paks_dir.clone(), k));
+                k
+            }
+        };
+        let space = if kind == LinkKind::Copy { disk_space(&paks_dir) } else { None };
+        Ok(LinkInfo {
+            kind,
+            mods_drive: drive_of(&mods_dir),
+            game_drive: drive_of(&paks_dir),
+            game_free: space.map(|s| s.0),
+            game_total: space.map(|s| s.1),
+            mods_size: space.map(|_| pack_size(&mods_dir)),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// Links src beside dst and renames it over dst, so the game never sees dst missing.
+// False when the new link would only be another copy.
+fn relink_file(src: &Path, dst: &Path) -> Result<bool, String> {
+    let mut name = dst.file_name().unwrap_or_default().to_os_string();
+    name.push(".rmm-relink");
+    let tmp = dst.with_file_name(name);
+    let _ = fs::remove_file(&tmp);
+    let kind = link_file(src, &tmp).map_err(|e| format!("Could not link {}: {}", dst.display(), e))?;
+    if kind == LinkKind::Copy {
+        let _ = fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        if e.kind() == std::io::ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32)) {
+            "Close Ready or Not and try again".to_string()
+        } else {
+            format!("Could not replace {}: {}", dst.display(), e)
+        }
+    })?;
+    Ok(true)
+}
+
+/// Turns the game's copies of enabled mods' files into links, once links work. Stops at the first file
+/// that would still be a copy. Returns how many files were relinked.
+pub(crate) fn relink_enabled(mods_dir: &Path, paks_dir: &Path) -> Result<usize, String> {
+    if crate::subscribe::any_op_running(mods_dir) {
+        return Err("A pack is busy, try again when it finishes".to_string());
+    }
+    let mut relinked = 0;
+    for m in scan_dir(mods_dir).into_iter().filter(|m| m.enabled) {
+        let Ok(mod_dir) = resolve_key(mods_dir, &m.id) else { continue };
+        let paks = planned_links(&mod_dir, paks_dir, &m.id).into_iter().map(|(src, dst, _)| (src, dst));
+        let loose = crate::loose::placed_pairs(mods_dir, paks_dir, &m.id, &mod_dir);
+        for (src, dst) in paks.chain(loose) {
+            if !is_copy(&dst) {
+                continue;
+            }
+            if !relink_file(&src, &dst)? {
+                return Ok(relinked);
+            }
+            relinked += 1;
+        }
+    }
+    Ok(relinked)
+}
+
+#[derive(Serialize, Debug)]
+pub struct Relinked {
+    pub files: usize,
+    /// Bytes the game drive gained, where the drive's space can be read
+    pub freed: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn relink_mods(app_handle: AppHandle) -> Result<Relinked, String> {
+    let mods_dir = get_mods_dir(&app_handle)?;
+    let paks_dir = get_paks_dir(&app_handle)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let before = disk_space(&paks_dir);
+        let files = relink_enabled(&mods_dir, &paks_dir)?;
+        let freed = before.zip(disk_space(&paks_dir)).map(|(b, a)| a.0.saturating_sub(b.0));
+        Ok(Relinked { files, freed })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Opens the Windows Settings page with the Developer Mode switch
+#[tauri::command]
+pub fn open_developer_settings() -> Result<(), String> {
+    tauri_plugin_opener::open_url("ms-settings:developers", None::<&str>).map_err(|e| e.to_string())
 }
 
 pub(crate) fn is_deployable(path: &Path) -> bool {
@@ -611,7 +822,8 @@ fn unlink_paks(paks_dir: &Path, key: &str) -> Result<usize, String> {
     Ok(removed)
 }
 
-#[cfg(unix)]
+/// Removes Paks symlinks into the mods folder whose mod file is gone. Hard links and copies on Windows
+/// cannot dangle, so they are left alone.
 pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
     if !mods_dir.exists() {
         return 0;
@@ -634,14 +846,6 @@ pub(crate) fn sweep_orphans(paks_dir: &Path, mods_dir: &Path) -> usize {
         }
     }
     removed + loose
-}
-
-#[cfg(windows)]
-pub(crate) fn sweep_orphans(_paks_dir: &Path, mods_dir: &Path) -> usize {
-    if !mods_dir.exists() {
-        return 0;
-    }
-    crate::loose::sweep(mods_dir)
 }
 
 /// Sets the file by hand for a mod installed before files were recorded. A pack with the mod then has a change to publish.
@@ -1295,7 +1499,12 @@ pub fn pack_size(pack_dir: &Path) -> u64 {
         .sum()
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+// Files the app writes over in place, which must never be shared with another pack
+const REWRITTEN_IN_PLACE: [&str; 2] = ["metadata.json", "thumbnail.jpg"];
+
+// Copies a folder, hard linking each file where it can, so forks and syncs share the paks on disk.
+// A shared file is only ever replaced, never written to, so a change in one pack cannot reach the other.
+pub(crate) fn link_tree(from: &Path, to: &Path) -> Result<(), String> {
     for entry in walkdir::WalkDir::new(from).follow_links(false) {
         let entry = entry.map_err(|e| format!("Failed to read {}: {}", from.display(), e))?;
         let rel = entry.path().strip_prefix(from).map_err(|e| e.to_string())?;
@@ -1303,30 +1512,59 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
         if entry.file_type().is_dir() {
             fs::create_dir_all(&dest).map_err(|e| format!("Failed to create {}: {}", dest.display(), e))?;
         } else if entry.file_type().is_file() {
+            if !REWRITTEN_IN_PLACE.contains(&entry.file_name().to_string_lossy().as_ref()) && fs::hard_link(entry.path(), &dest).is_ok() {
+                continue;
+            }
             fs::copy(entry.path(), &dest).map_err(|e| format!("Failed to copy {}: {}", entry.path().display(), e))?;
         }
     }
     Ok(())
 }
 
+/// A mod's state as a fork's base and a fork sync compare it. A recorded install hash is used when given,
+/// otherwise the folder is hashed with the pack's hash cache and the entries still valid go into fresh.
+pub(crate) fn mod_state(
+    dir: &Path,
+    id: &str,
+    record: Option<&crate::packs::InstalledMod>,
+    cache: &BTreeMap<String, crate::packs::CachedHash>,
+    fresh: &mut BTreeMap<String, crate::packs::CachedHash>,
+) -> Result<crate::packs::ModState, String> {
+    let meta = read_meta(dir);
+    let name = meta.as_ref().and_then(|m| m.get("name")).and_then(|n| n.as_str()).unwrap_or(id).to_string();
+    let hash = match record {
+        Some(record) => record.hash.clone(),
+        None => {
+            let files = crate::hashing::hash_mod_files_cached(dir, id, cache, fresh, &mut |_| {})?;
+            crate::hashing::dir_mod_hash(dir, &files)
+        }
+    };
+    Ok(crate::packs::ModState { name, version: meta_version(meta.as_ref()), hash, nexus_mod_id: id.parse().ok() })
+}
+
+/// mod_state for every mod of a pack, keyed by mod id. Install records are used only when trust_records is set.
+pub(crate) fn pack_mod_states(
+    pack_dir: &Path,
+    manifest: &PackManifest,
+    trust_records: bool,
+    fresh: &mut BTreeMap<String, crate::packs::CachedHash>,
+) -> Result<BTreeMap<String, crate::packs::ModState>, String> {
+    // Records go stale once your own pack is edited after a publish, so its files are hashed then
+    let records_fresh = manifest.source.is_some() || manifest.published.as_ref().is_some_and(|p| !p.dirty);
+    let mut out = BTreeMap::new();
+    for id in &manifest.mod_ids {
+        let record = manifest.installed_hashes.get(id).filter(|_| trust_records && records_fresh);
+        out.insert(id.clone(), mod_state(&pack_dir.join(id), id, record, &manifest.local_hashes, fresh)?);
+    }
+    Ok(out)
+}
+
 // Keeps the source's history and records its mods so the fork's first publish can diff against them.
 // A fork without a changelog still works, so failures here are only logged.
 fn write_fork_changelog(pack_dir: &Path, source: &PackManifest, staged: &Path) {
     let build = || -> Result<crate::packs::Changelog, String> {
-        let mut base = crate::packs::BaseSnapshot { name: source.name.clone(), version: source.version.clone(), ..Default::default() };
-        for id in &source.mod_ids {
-            let dir = pack_dir.join(id);
-            let meta = read_meta(&dir);
-            let name = meta.as_ref().and_then(|m| m.get("name")).and_then(|n| n.as_str()).unwrap_or(id).to_string();
-            let hash = match source.installed_hashes.get(id) {
-                Some(record) => record.hash.clone(),
-                None => {
-                    let files = crate::hashing::hash_mod_files_cached(&dir, id, &source.local_hashes, &mut BTreeMap::new(), &mut |_| {})?;
-                    crate::hashing::dir_mod_hash(&dir, &files)
-                }
-            };
-            base.mods.insert(id.clone(), crate::packs::ModState { name, version: meta_version(meta.as_ref()), hash, nexus_mod_id: id.parse().ok() });
-        }
+        let mods = pack_mod_states(pack_dir, source, true, &mut BTreeMap::new())?;
+        let base = crate::packs::BaseSnapshot { name: source.name.clone(), version: source.version.clone(), mods };
         let mut log = crate::packs::read_changelog(pack_dir);
         log.base = Some(base);
         Ok(log)
@@ -1417,7 +1655,7 @@ pub async fn create_pack(app_handle: tauri::AppHandle, name: String, keys: Vec<S
 }
 
 // Copies the pack into a staging folder and renames it into place, so a failure leaves nothing behind.
-fn fork_pack_dir(mods_dir: &Path, pack_id: &str, new_name: &str) -> Result<PackManifest, String> {
+pub(crate) fn fork_pack_dir(mods_dir: &Path, pack_id: &str, new_name: &str) -> Result<PackManifest, String> {
     let pack_dir = mods_dir.join(pack_id);
     let source = match read_manifest(&pack_dir) {
         Some(m) if parse_key(&format!("{}/1", pack_id)).is_ok() => m,
@@ -1435,7 +1673,7 @@ fn fork_pack_dir(mods_dir: &Path, pack_id: &str, new_name: &str) -> Result<PackM
         let staged = staging.join(&new_id);
         fs::create_dir_all(&staged).map_err(|e| format!("Failed to create staging folder: {}", e))?;
         for dir_name in child_dirs(&pack_dir)? {
-            copy_tree(&pack_dir.join(&dir_name), &staged.join(&dir_name))?;
+            link_tree(&pack_dir.join(&dir_name), &staged.join(&dir_name))?;
             clear_enabled_flag(&staged.join(&dir_name))?;
         }
         let manifest = PackManifest {
@@ -1447,6 +1685,11 @@ fn fork_pack_dir(mods_dir: &Path, pack_id: &str, new_name: &str) -> Result<PackM
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
+            upstream: Some(crate::packs::Upstream {
+                pack_id: source.pack_id.clone(),
+                source: source.source.clone(),
+                version: source.version.clone(),
+            }),
             ..Default::default()
         };
         write_manifest(&staged, &manifest)?;
@@ -2275,6 +2518,8 @@ pub async fn install_addon(app_handle: tauri::AppHandle, mod_id: String, archive
             let ext = std::path::Path::new(&fname).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
             if is_deployable(Path::new(&fname)) {
                 let outpath = addons_dir.join(&fname);
+                // The old file may be hard linked into another pack, so it is unlinked rather than written over
+                let _ = std::fs::remove_file(&outpath);
                 let mut outfile = std::fs::File::create(&outpath).map_err(|e| format!("Failed to create addon file: {}", e))?;
                 std::io::copy(&mut file, &mut outfile).map_err(|e| format!("Failed to extract addon: {}", e))?;
                 if ext == "pak" {
@@ -2464,12 +2709,7 @@ pub async fn remove_addon(app_handle: tauri::AppHandle, mod_id: String, filename
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::testutil::scratch;
 
     #[test]
     fn stand_in_game_mirrors_the_real_one_without_touching_it() {
@@ -2717,6 +2957,28 @@ mod tests {
     }
 
     #[test]
+    fn relinking_turns_copies_in_the_game_into_links() {
+        let (m, game, p) = loose_setup("relink", "183");
+        let voice = game.join("ReadyOrNot/Content/VO_MOD/SWATJudge/x.ogg");
+        enable_key(&m, &p, "183").unwrap();
+        // Only Windows can tell its own copy of a game file from the game's, by size
+        let copied = if cfg!(windows) { vec![p.join("183_a.pak"), voice.clone()] } else { vec![p.join("183_a.pak")] };
+        for dst in &copied {
+            let bytes = fs::read(dst).unwrap();
+            fs::remove_file(dst).unwrap();
+            fs::write(dst, bytes).unwrap();
+            assert!(is_copy(dst));
+        }
+        assert_eq!(relink_enabled(&m, &p).unwrap(), copied.len());
+        assert!(copied.iter().all(|d| !is_copy(d)));
+        assert_eq!(fs::read(&voice).unwrap(), b"ogg");
+        assert_eq!(relink_enabled(&m, &p).unwrap(), 0);
+        assert!(names(&p).iter().all(|n| !n.ends_with(".rmm-relink")));
+        disable_key(&m, &p, "183").unwrap();
+        assert!(!game.join("ReadyOrNot/Content/VO_MOD").exists());
+    }
+
+    #[test]
     fn a_loose_conflict_stops_the_enable_and_links_nothing() {
         let (m, _game, p) = loose_setup("loose-enable-conflict", "183");
         put(&m, "184/b.pak", b"pak");
@@ -2789,6 +3051,52 @@ mod tests {
         assert!(!entry_present(&p.join("7_b.pak")));
         assert!(entry_present(&p.join("5543_a.pak")));
         assert!(p.join("pakchunk0-Windows.pak").exists());
+    }
+
+    // Symlinks need Developer Mode or admin rights, so without them there is nothing to sweep
+    #[cfg(windows)]
+    #[test]
+    fn sweep_orphans_removes_dangling_symlinks_on_windows() {
+        let m = scratch("mods");
+        let p = scratch("paks");
+        fs::create_dir_all(m.join("5543")).unwrap();
+        fs::write(m.join("5543/a.pak"), b"x").unwrap();
+        if std::os::windows::fs::symlink_file(m.join("7/b.pak"), p.join("7_b.pak")).is_err() {
+            eprintln!("symlinks are not allowed here, skipped");
+            return;
+        }
+        std::os::windows::fs::symlink_file(m.join("5543/a.pak"), p.join("5543_a.pak")).unwrap();
+        fs::hard_link(m.join("5543/a.pak"), p.join("5543_c.pak")).unwrap();
+        assert_eq!(sweep_orphans(&p, &m), 1);
+        assert!(!entry_present(&p.join("7_b.pak")));
+        assert!(entry_present(&p.join("5543_a.pak")));
+        assert!(entry_present(&p.join("5543_c.pak")));
+    }
+
+    #[test]
+    fn the_link_probe_leaves_nothing_behind() {
+        let m = scratch("probe-mods");
+        let p = scratch("probe-paks");
+        let kind = probe_link_kind(&m, &p).unwrap();
+        if cfg!(unix) {
+            assert_eq!(kind, LinkKind::Symlink);
+        }
+        assert!(names(&m).is_empty() && names(&p).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_link_on_windows_gives_a_symlink_when_allowed() {
+        let m = scratch("mods");
+        let p = scratch("paks");
+        fs::create_dir_all(&m).unwrap();
+        fs::create_dir_all(&p).unwrap();
+        fs::write(m.join("a.pak"), b"mod").unwrap();
+        create_link(&m.join("a.pak"), &p.join("1_a.pak")).unwrap();
+        assert_eq!(fs::read(p.join("1_a.pak")).unwrap(), b"mod");
+        let allowed = std::os::windows::fs::symlink_file(m.join("a.pak"), p.join("probe.pak")).is_ok();
+        let is_link = fs::symlink_metadata(p.join("1_a.pak")).unwrap().file_type().is_symlink();
+        assert_eq!(is_link, allowed);
     }
 
     #[test]
@@ -3003,6 +3311,19 @@ mod tests {
         sweep_staging(&m.join("missing"));
     }
 
+    // A folder opened to set its times. Windows only opens folders with FILE_FLAG_BACKUP_SEMANTICS.
+    fn dir_handle(dir: &Path) -> fs::File {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+            options.access_mode(0x100).custom_flags(0x0200_0000);
+        }
+        options.open(dir).unwrap()
+    }
+
     #[test]
     fn sweep_staging_removes_only_week_old_download_caches() {
         let m = scratch("sweep-cache");
@@ -3010,7 +3331,7 @@ mod tests {
         put(&cache, "Old/aa", b"a");
         put(&cache, "New/bb", b"b");
         let old = std::time::SystemTime::now() - CACHE_MAX_AGE - std::time::Duration::from_secs(60);
-        fs::File::open(cache.join("Old")).unwrap().set_modified(old).unwrap();
+        dir_handle(&cache.join("Old")).set_modified(old).unwrap();
         sweep_staging(&m);
         assert_eq!(names(&cache), vec!["New"]);
     }
@@ -4005,6 +4326,23 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn fork_shares_paks_but_not_files_written_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let m = scratch("fork-links");
+        put(&m, "CS/3063/a.pak", b"aaa");
+        put(&m, "CS/3063/thumbnail.jpg", b"jpg");
+        put(&m, "CS/3063/metadata.json", br#"{"enabled": true}"#);
+        crate::packs::write_manifest(&m.join("CS"), &crate::packs::PackManifest {
+            pack_id: "CS".into(), name: "CS".into(), mod_ids: vec!["3063".into()], ..Default::default() }).unwrap();
+        fork_pack_dir(&m, "CS", "Fork").unwrap();
+        let ino = |rel: &str| fs::metadata(m.join(rel)).unwrap().ino();
+        assert_eq!(ino("CS/3063/a.pak"), ino("Fork/3063/a.pak"));
+        assert_ne!(ino("CS/3063/thumbnail.jpg"), ino("Fork/3063/thumbnail.jpg"));
+        assert_ne!(ino("CS/3063/metadata.json"), ino("Fork/3063/metadata.json"));
+    }
+
+    #[test]
     fn fork_copies_and_unlocks() {
         use crate::packs::{write_manifest, PackManifest, PackSource};
         let m = scratch("fork-ok");
@@ -4038,6 +4376,10 @@ mod tests {
         let saved = read_manifest(&m.join("My-Fork")).unwrap();
         assert!(saved.source.is_none() && saved.installed_hashes.is_empty() && saved.published.is_none());
         assert!(saved.local_hashes.is_empty());
+        let upstream = saved.upstream.unwrap();
+        assert_eq!((upstream.pack_id.as_str(), upstream.version.as_deref()), ("CS", Some("1.2")));
+        assert_eq!(upstream.source, Some(PackSource { kind: "drive".into(), folder_id: Some("f".into()), ..Default::default() }));
+        assert_eq!(fork.upstream, read_manifest(&m.join("My-Fork")).unwrap().upstream);
         crate::packs::ensure_pack_editable(&m, "My-Fork").unwrap();
         assert_eq!(tree(&m.join("CS")), before);
         assert_eq!(read_json(&m.join("CS/3063/metadata.json"))["enabled"], Value::Bool(true));
@@ -4051,9 +4393,26 @@ mod tests {
         assert_eq!(copy.mod_ids, ["3063"]);
         let saved = read_manifest(&m.join("Casual-Copy")).unwrap();
         assert!(saved.source.is_none() && saved.published.is_none());
+        let upstream = saved.upstream.unwrap();
+        assert_eq!((upstream.pack_id.as_str(), upstream.source), ("CS", None));
         assert_eq!(read_json(&m.join("Casual-Copy/3063/metadata.json"))["name"], "Vests");
         assert_eq!(crate::packs::read_changelog(&m.join("Casual-Copy")).base.map(|b| b.name).as_deref(), Some("Casual Shitters"));
         assert!(read_manifest(&m.join("CS")).unwrap().published.is_some());
+    }
+
+    #[test]
+    fn states_hash_the_files_of_a_pack_edited_since_its_publish() {
+        use crate::packs::{InstalledMod, PackManifest, Published};
+        let m = scratch("stale-records");
+        put(&m, "CS/3063/a.pak", b"replaced");
+        let recorded = || [("3063".to_string(), InstalledMod { hash: "recorded".into(), files: Default::default() })].into();
+        let state = |dirty: bool| {
+            let man = PackManifest { mod_ids: vec!["3063".into()], installed_hashes: recorded(),
+                published: Some(Published { server: Some("https://packs.example".into()), dirty }), ..Default::default() };
+            pack_mod_states(&m.join("CS"), &man, true, &mut BTreeMap::new()).unwrap()["3063"].hash.clone()
+        };
+        assert_eq!(state(false), "recorded");
+        assert_ne!(state(true), "recorded");
     }
 
     #[test]
@@ -4070,6 +4429,7 @@ mod tests {
             pack_id: "CS".into(), name: "Casual".into(), version: Some("1.2".into()),
             mod_ids: vec!["3063".into(), "4296".into()],
             installed_hashes: [("3063".to_string(), InstalledMod { hash: "recorded".into(), files: Default::default() })].into(),
+            published: Some(crate::packs::Published { server: Some("https://packs.example".into()), dirty: false }),
             ..Default::default() }).unwrap();
         let history = vec![VersionEntry { version: "1.2".into(), published_at: 9, notes: "Older notes".into(), publisher: None }];
         write_changelog(&pack, &Changelog { entries: history.clone(), base: Some(BaseSnapshot { name: "Origin".into(), ..Default::default() }) }).unwrap();

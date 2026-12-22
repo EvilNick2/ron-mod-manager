@@ -538,13 +538,8 @@ pub async fn sign_out_server(base: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::scratch;
     use crate::server::ServerError;
-
-    fn temp(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn pkce_matches_rfc_7636() {
@@ -593,7 +588,7 @@ mod tests {
 
     #[test]
     fn default_server_always_listed() {
-        let dir = temp("servers-default");
+        let dir = scratch("servers-default");
         assert_eq!(servers_in(&dir), vec![DEFAULT_SERVER.to_string()]);
         std::fs::write(dir.join(SERVERS_FILE), "[]").unwrap();
         assert_eq!(servers_in(&dir), vec![DEFAULT_SERVER.to_string()]);
@@ -605,7 +600,7 @@ mod tests {
 
     #[test]
     fn remember_and_forget_servers() {
-        let dir = temp("servers-remember");
+        let dir = scratch("servers-remember");
         remember_server_in(&dir, "https://a.test").unwrap();
         remember_server_in(&dir, "https://a.test").unwrap();
         remember_server_in(&dir, DEFAULT_SERVER).unwrap();
@@ -619,8 +614,8 @@ mod tests {
     #[test]
     fn servers_used_by_packs_stay_listed() {
         use crate::packs::{self, PackManifest, PackSource, Published};
-        let dir = temp("servers-packs");
-        let mods = temp("servers-packs-mods");
+        let dir = scratch("servers-packs");
+        let mods = scratch("servers-packs-mods");
         let put = |id: &str, source: Option<PackSource>, published: Option<Published>| {
             let pack_dir = mods.join(id);
             std::fs::create_dir_all(&pack_dir).unwrap();
@@ -644,14 +639,14 @@ mod tests {
 
     #[test]
     fn write_servers_replaces_through_a_temp_file() {
-        let dir = temp("servers-write");
+        let dir = scratch("servers-write");
         let list = vec![DEFAULT_SERVER.to_string(), "https://a.test".to_string()];
         write_servers(&dir, &list).unwrap();
         assert_eq!(read_servers(&dir), list);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         // A folder in the file's place makes the write fail and is left alone
-        let blocked = temp("servers-blocked");
+        let blocked = scratch("servers-blocked");
         std::fs::create_dir(blocked.join(SERVERS_FILE)).unwrap();
         assert!(write_servers(&blocked, &list).is_err());
         assert!(remember_server_in(&blocked, "https://b.test").is_err());

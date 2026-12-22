@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
-  store, type CloseBlocked, type ModRef, type PackManifest, type PackProgress, type PackRef, type ServerStatus, type ServerUser, type UpdateCheck
+  store, type CloseBlocked, type ForkStatus, type ModRef, type PackManifest, type PackProgress, type PackRef, type ServerStatus, type ServerUser,
+  type SyncChoice, type UpdateCheck
 } from "./store";
 import { showAlert, showChoice, showConfirm, showCopy, showPrompt } from "./dialogs";
 
@@ -88,6 +89,8 @@ export async function refreshMods(): Promise<void> {
   const refreshed: any[] = await invoke("scan_local_mods");
   store.mods = refreshed;
   await loadPacks();
+  // A change to a source pack can give its forks something to sync. Not awaited, the compare uses cached hashes.
+  if (store.packs.some((p) => p.upstream)) void checkForkSync();
   const sel = store.selectedMod;
   if (sel && !sel.is_online) {
     store.selectedMod = refreshed.find((m: any) => m.id === sel.id) ?? null;
@@ -364,6 +367,10 @@ export function progressLine(p: PackProgress): string {
       return `Extracting ${count}${file}`;
     case "installing":
       return "Installing";
+    case "syncing":
+      return `Syncing ${count}`;
+    case "enabling":
+      return `Turning mods on ${count}`;
     case "exporting":
       return `Exporting ${count}${file}`;
     default:
@@ -595,6 +602,122 @@ export async function checkPackUpdates(): Promise<void> {
   } catch (e) {
     console.error("Failed to check modpack updates:", e);
   }
+  if (seq === updateCheckSeq) await checkForkSync();
+}
+
+let forkSyncSeq = 0;
+
+// Compares each fork with its source. A fork that cannot be compared is left out.
+export async function checkForkSync(): Promise<void> {
+  const seq = ++forkSyncSeq;
+  try {
+    const statuses = await invoke("fork_sync_status") as ForkStatus[];
+    if (seq !== forkSyncSeq) return;
+    store.forkSync = Object.fromEntries(statuses.map((s) => [s.pack_id, s]));
+  } catch (e) {
+    console.error("Failed to compare forks with their sources:", e);
+  }
+}
+
+export function versionText(version: string | null | undefined): string {
+  return version ? `v${version.replace(/^[vV]/, "")}` : "";
+}
+
+export function forkSyncLine(status: ForkStatus): string {
+  return status.source_version ? `Source is ${versionText(status.source_version)}` : "Source changed";
+}
+
+export function changeCount(n: number): string {
+  return n === 1 ? "1 change" : `${n} changes`;
+}
+
+export function openForkSync(pack: PackManifest): void {
+  if (store.inFlight[pack.pack_id]) return;
+  store.forkSyncFor = pack.pack_id;
+}
+
+// Matches forksync::SOURCE_DELETED
+export const SOURCE_DELETED = "The pack this fork came from was deleted";
+
+export async function unlinkForkSource(pack: PackManifest): Promise<void> {
+  try {
+    await invoke("unlink_fork_source", { packId: pack.pack_id });
+  } catch (e) {
+    console.error("Failed to unlink the source:", e);
+    await showAlert("Failed to unlink the source: " + e);
+  }
+  delete store.forkSync[pack.pack_id];
+  await loadPacks().catch((e) => console.error("Failed to load packs:", e));
+}
+
+// A source that is gone can be unlinked from the error, other failures are only shown
+export async function alertSyncFailure(pack: PackManifest, e: unknown): Promise<void> {
+  if (String(e).startsWith(SOURCE_DELETED)) {
+    const unlink = await showConfirm(String(e), { title: `Sync ${pack.name}`, confirmLabel: "Unlink", cancelLabel: "Keep" });
+    if (unlink) await unlinkForkSource(pack);
+    return;
+  }
+  await alertFailure("Failed to sync: ", e);
+}
+
+interface SyncSummary {
+  applied: number;
+  not_enabled: string[];
+  removed_keys: string[];
+  failed_deletes: string[];
+}
+
+export async function syncFork(pack: PackManifest, choices: [string, SyncChoice][]): Promise<void> {
+  if (store.inFlight[pack.pack_id]) return;
+  let summary: SyncSummary | null = null;
+  let failed: { error: unknown } | null = null;
+  beginOp(pack.pack_id, pack.name);
+  try {
+    summary = await invoke("sync_fork", { packId: pack.pack_id, choices }) as SyncSummary;
+  } catch (e) {
+    if (e !== CANCELLED) {
+      console.error("Failed to sync:", e);
+      failed = { error: e };
+    }
+  }
+  endOp(pack.pack_id);
+  if (failed !== null) await alertSyncFailure(pack, failed.error);
+  await refreshMods().catch((e) => console.error("Failed to refresh mods:", e));
+  await loadPresets().catch((e) => console.error("Failed to load presets:", e));
+  await checkPackUpdates();
+  if (summary === null) return;
+  if (summary.failed_deletes.length > 0) {
+    console.warn(`Folders left behind after syncing ${pack.name}:`, summary.failed_deletes);
+  }
+  if (summary.not_enabled.length > 0) {
+    await showAlert(`${pack.name} was synced, but these mods could not be turned on: ${summary.not_enabled.join(", ")}`);
+  }
+}
+
+// For a fork made before forks kept their source. Installed packs named like the one it was forked from come first.
+export async function linkForkSource(pack: PackManifest, baseName: string): Promise<void> {
+  const others = store.packs.filter((p) => p.pack_id !== pack.pack_id);
+  if (others.length === 0) {
+    await showAlert(`Install ${baseName} first, then link it here.`);
+    return;
+  }
+  const named = (p: PackManifest) => p.name.trim().toLowerCase() === baseName.trim().toLowerCase();
+  const ordered = [...others.filter(named), ...others.filter((p) => !named(p))];
+  const picked = await showChoice(
+    `Which pack was ${pack.name} forked from? It was made from ${baseName}.`,
+    ordered.map((p) => ({ label: packLabel(p.name, versionText(p.version) || null), value: p.pack_id })),
+    { title: "Link to source" },
+  );
+  if (picked === null) return;
+  try {
+    await invoke("link_fork_source", { packId: pack.pack_id, upstreamPackId: picked });
+  } catch (e) {
+    console.error("Failed to link the source:", e);
+    await showAlert("Failed to link the source: " + e);
+    return;
+  }
+  await loadPacks().catch((e) => console.error("Failed to load packs:", e));
+  await checkForkSync();
 }
 
 export function updateLine(check: UpdateCheck): string {
@@ -965,19 +1088,10 @@ export async function createPack(): Promise<void> {
 // A linked pack is forked, one of your own is duplicated. Both make an unlinked, unpublished copy.
 export async function forkPack(pack: PackManifest): Promise<void> {
   if (store.inFlight[pack.pack_id]) return;
-  const [verb, noun, doing] = pack.source ? ["Fork", "fork", "Forking"] : ["Duplicate", "copy", "Duplicating"];
-  let size: number;
-  try {
-    size = await invoke("get_pack_size", { packId: pack.pack_id }) as number;
-  } catch (e) {
-    console.error(`Failed to ${verb.toLowerCase()}:`, e);
-    await showAlert(`Failed to ${verb.toLowerCase()}: ` + e);
-    return;
-  }
+  const [verb, noun] = pack.source ? ["Fork", "fork"] : ["Duplicate", "copy"];
+  // No size warning, the copy shares the mods' files with the pack instead of copying them
   const name = await showPrompt(`Name for the ${noun}:`, `${pack.name} (${noun})`, { title: `${verb} ${pack.name}` });
   if (name === null || store.inFlight[pack.pack_id]) return;
-  if (!(await showConfirm(`${doing} copies ${formatSize(size)} of mods. Continue?`))) return;
-  if (store.inFlight[pack.pack_id]) return;
   let failed: { error: unknown } | null = null;
   beginOp(pack.pack_id, pack.name);
   try {
@@ -990,6 +1104,7 @@ export async function forkPack(pack: PackManifest): Promise<void> {
     await refreshMods().catch((e) => console.error("Failed to refresh mods:", e));
   }
   if (failed !== null) await showAlert(`Failed to ${verb.toLowerCase()}: ` + failed.error);
+  else await checkForkSync();
 }
 
 // Program files (dlls, anything into Binaries) a pack mod would place need the user's yes first

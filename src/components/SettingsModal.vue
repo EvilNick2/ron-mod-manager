@@ -2,8 +2,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { store } from "../store";
 import { refreshMods, loadServers, signInServer, signOutServer, hostOf, checkPackUpdates, acceptInvite, formatSize } from "../packActions";
-import { showAlert, showConfirm } from "../dialogs";
-import { onMounted, ref } from "vue";
+import { showAlert, showChoice, showConfirm } from "../dialogs";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import { X, Globe, Crosshair, Info } from 'lucide-vue-next';
 
 const activeTab = ref("Global");
@@ -14,6 +16,73 @@ const reportPackUse = ref(true);
 const packUseBlocked = ref(false);
 const backups = ref<{ files: number; bytes: number } | null>(null);
 const restoring = ref(false);
+
+// Matches steam::LaunchStatus
+interface LaunchStatus {
+  error: string | null;
+  account: number | null;
+  options: string;
+  enabled: boolean;
+  stale_path: boolean;
+  other_account: number | null;
+  steam_running: boolean;
+}
+const launchStatus = ref<LaunchStatus | null>(null);
+const launchChoice = ref<"ask" | "always" | "never">("ask");
+
+async function setLaunchChoice(choice: "ask" | "always" | "never") {
+  try {
+    await invoke("launch_set_choice", { choice });
+    launchChoice.value = choice;
+  } catch (e) {
+    await showAlert("Could not save the choice: " + e);
+  }
+}
+const launchBusy = ref(false);
+
+async function loadLaunchStatus() {
+  try {
+    launchStatus.value = await invoke("steam_launch_status");
+  } catch (e) {
+    console.error("Failed to read the Steam launch options:", e);
+  }
+}
+
+// Matches steam::STEAM_RUNNING
+const STEAM_RUNNING = "Steam is running";
+
+async function setLaunchCheck(on: boolean) {
+  const status = launchStatus.value;
+  if (!status || status.error || (status.enabled === on && !status.stale_path)) return;
+  launchBusy.value = true;
+  try {
+    try {
+      launchStatus.value = await invoke("set_launch_check", { on });
+    } catch (e) {
+      if (String(e) !== STEAM_RUNNING) throw e;
+      const ok = await showConfirm(
+        `Steam saves its settings when it exits, so it has to be closed while the manager changes Ready or Not's launch options. Steam starts again afterwards, and your own options are kept.\n\nNow: ${status.options || "(none)"}`,
+        { title: "Restart Steam?", confirmLabel: "Restart Steam and continue" },
+      );
+      if (!ok) return;
+      const closed: boolean = await invoke("close_steam");
+      if (!closed) {
+        await showAlert("Steam did not close. Exit it from its menu, then try again.");
+        return;
+      }
+      try {
+        launchStatus.value = await invoke("set_launch_check", { on });
+      } finally {
+        await invoke("start_steam").catch((e) => console.error("Failed to start Steam:", e));
+      }
+    }
+  } catch (e) {
+    await showAlert("Could not change the launch options: " + e);
+  } finally {
+    launchBusy.value = false;
+    if (!launchStatus.value || launchStatus.value === status) await loadLaunchStatus();
+  }
+}
 
 async function loadBackups() {
   try {
@@ -48,14 +117,118 @@ async function restoreAllGameFiles() {
   }
 }
 
+// Matches vfs::LinkInfo
+type LinkInfo = {
+  kind: "symlink" | "hard_link" | "copy";
+  mods_drive: string | null;
+  game_drive: string | null;
+  game_free: number | null;
+  game_total: number | null;
+  mods_size: number | null;
+};
+const linkInfo = ref<LinkInfo | null>(null);
+// Set once the user opens the Developer Mode page, until links work
+const devOpened = ref(false);
+const relinkNote = ref("");
+const relinkFailed = ref(false);
+const stillCopying = ref(false);
+
+async function loadLinkInfo(recheck = false) {
+  try {
+    const was = linkInfo.value?.kind;
+    linkInfo.value = await invoke<LinkInfo>("mods_link_kind", { recheck });
+    stillCopying.value = recheck && linkInfo.value.kind === "copy";
+    if (was === "copy" && linkInfo.value.kind !== "copy") {
+      devOpened.value = false;
+      await relink();
+    }
+  } catch (e) {
+    linkInfo.value = null;
+    console.error("Could not check how mods are linked:", e);
+  }
+}
+
+async function relink() {
+  try {
+    const r = await invoke<{ files: number; freed: number | null }>("relink_mods");
+    relinkFailed.value = false;
+    if (r.files === 0) {
+      relinkNote.value = "";
+      return;
+    }
+    const drive = linkInfo.value?.game_drive ?? "the game drive";
+    relinkNote.value = r.freed
+      ? `Your mods now link instead of copying. ${formatSize(r.freed)} freed on ${drive}.`
+      : "Your mods now link instead of copying.";
+  } catch (e) {
+    relinkFailed.value = true;
+    relinkNote.value = `Your mods are still copies in the game: ${e}`;
+  }
+}
+
+async function openDeveloperMode() {
+  try {
+    await invoke("open_developer_settings");
+    devOpened.value = true;
+  } catch (e) {
+    await showAlert("Could not open Windows Settings: " + e);
+  }
+}
+
+const copyNote = computed(() => {
+  const info = linkInfo.value;
+  if (!info || info.kind !== "copy") return "";
+  if (info.mods_drive && info.game_drive && info.mods_drive !== info.game_drive) {
+    return `Your mods are on ${info.mods_drive} and the game is on ${info.game_drive}, so turning a mod on copies it to ${info.game_drive}.`;
+  }
+  return "The game's drive cannot link files, so turning a mod on copies it.";
+});
+
+// Moving the mods needs 15% of the game drive left free afterwards
+const roomOnGameDrive = computed(() => {
+  const info = linkInfo.value;
+  if (info?.game_free == null || info.game_total == null || info.mods_size == null) return true;
+  return info.game_free - info.mods_size >= 0.15 * info.game_total;
+});
+
+// Where a move to the game drive puts the mods, when they fit there
+const moveTarget = computed(() => {
+  const info = linkInfo.value;
+  if (!info?.game_drive || !info.mods_drive || info.game_drive === info.mods_drive || !roomOnGameDrive.value) return "";
+  return `${info.game_drive}\\RoN Mod Manager`;
+});
+
+const devModeNote = computed(() => {
+  const keep = linkInfo.value?.mods_drive ? ` and keep them on ${linkInfo.value.mods_drive}` : "";
+  const lead = moveTarget.value ? `Or turn on Developer Mode to link them${keep}.` : `Turn on Developer Mode to link them instead${keep}.`;
+  return `${lead} Developer Mode is a Windows setting that also lets apps from outside the Store install. Its switch is under For developers.`;
+});
+
+const tooFullNote = computed(() => {
+  const drive = linkInfo.value?.game_drive;
+  return drive && !roomOnGameDrive.value ? `${drive} is too full to hold your mods folder, so they cannot move there.` : "";
+});
+
+// After the Developer Mode page is opened, coming back to the manager checks again
+let stopFocusWatch: (() => void) | null = null;
+onMounted(async () => {
+  stopFocusWatch = await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+    if (focused && devOpened.value) loadLinkInfo(true);
+  });
+});
+onUnmounted(() => stopFocusWatch?.());
+
 onMounted(async () => {
   loadServers();
+  loadLinkInfo();
   loadBackups();
+  loadLaunchStatus();
   try {
     store.defaultModStoragePath = await invoke("get_default_storage_path");
     
     const config: any = await invoke("load_config");
     reportPackUse.value = config.report_pack_use !== false;
+    launchChoice.value = config.launch_update_choice === "always" || config.launch_update_choice === "never" ? config.launch_update_choice : "ask";
     packUseBlocked.value = await invoke("pack_use_blocked");
     if (config.mod_storage_path) {
       store.modStoragePathStore = config.mod_storage_path;
@@ -100,18 +273,66 @@ async function openGamePath() {
 async function pickStorageFolder() {
   try {
     const folder: string | null = await invoke("pick_storage_folder");
-    if (folder) {
-      store.modStoragePathStore = folder;
-      const config: any = await invoke("load_config");
-      config.mod_storage_path = folder;
-      await invoke("save_config", { config });
-      
-      await refreshMods();
+    if (!folder || folder === (store.modStoragePathStore || store.defaultModStoragePath)) return;
+    if (store.mods.length > 0) {
+      const choice = await showChoice(
+        `Move your mods to ${folder}, or start with an empty folder there? Starting empty turns off the mods that are on now.`,
+        [
+          { label: "Move my mods", value: "move" },
+          { label: "Start empty", value: "empty" },
+        ],
+        { title: "Change mods folder" },
+      );
+      if (choice === "move") return moveModsTo(folder, false);
+      if (choice !== "empty") return;
+      await invoke("toggle_all_mods", { enable: false });
     }
+    store.modStoragePathStore = folder;
+    const config: any = await invoke("load_config");
+    config.mod_storage_path = folder;
+    await invoke("save_config", { config });
+    await refreshMods();
+    await loadLinkInfo();
   } catch (e) {
-    console.error("Storage Folder picker failed", e);
+    await showAlert("Could not change the mods folder: " + e);
   }
 }
+
+// Set while the mods folder moves, with the bytes copied so far when it is copied
+const moving = ref<{ done: number; total: number } | null>(null);
+
+async function moveModsTo(base: string, ask = true) {
+  if (ask) {
+    const size = linkInfo.value?.mods_size;
+    const what = size ? `your mods folder (${formatSize(size)})` : "your mods folder";
+    const ok = await showConfirm(
+      `Move ${what} to ${base}? Mods that are on are taken out of the game while they move and put back after.`,
+      { title: "Move mods", confirmLabel: "Move" },
+    );
+    if (!ok) return;
+  }
+  moving.value = { done: 0, total: 0 };
+  const stop = await listen<{ done: number; total: number }>("mods-move-progress", (e) => {
+    moving.value = e.payload;
+  });
+  try {
+    const notes = await invoke<string[]>("move_mods_folder", { newBase: base });
+    store.modStoragePathStore = base;
+    if (notes.length) await showAlert(notes.join("\n"), "Mods moved");
+  } catch (e) {
+    await showAlert(String(e), "Mods not moved");
+  } finally {
+    stop();
+    moving.value = null;
+    await refreshMods();
+    await loadLinkInfo();
+  }
+}
+
+const movePercent = computed(() => {
+  const m = moving.value;
+  return m && m.total > 0 ? Math.round((m.done / m.total) * 100) : 0;
+});
 
 async function saveGameConfig() {
   try {
@@ -123,6 +344,7 @@ async function saveGameConfig() {
     config.launch_options = pendingLaunchOptions.value;
     
     await invoke("save_config", { config });
+    await loadLinkInfo();
   } catch (e) {
     console.error("Failed to save game config", e);
   }
@@ -197,8 +419,36 @@ async function toggleReportPackUse(state: boolean) {
             <h3>Local Mod Storage Location <Info :size="14" color="#3b82f6" class="info-icon" /></h3>
             <p class="settings-desc">Select the master folder where mods are saved. A `ReadyOrNot` child folder is generated here automatically.</p>
             <div class="path-picker-row">
-              <button class="action-btn" @click="pickStorageFolder">Change</button>
+              <button class="action-btn" :disabled="!!moving" @click="pickStorageFolder">Change</button>
               <input type="text" readonly :value="store.modStoragePathStore || store.defaultModStoragePath" placeholder="Default System Storage..." class="path-input" />
+            </div>
+            <div v-if="moving" class="move-progress">
+              <p class="settings-desc">Moving your mods{{ moving.total ? ` (${movePercent}%)` : "" }}...</p>
+              <div class="move-track"><div class="move-fill" :style="{ width: movePercent + '%' }"></div></div>
+              <button class="action-btn" @click="invoke('cancel_mods_move')">Cancel</button>
+            </div>
+            <div v-else-if="copyNote" class="link-warn">
+              <p class="settings-desc">{{ copyNote }}</p>
+              <template v-if="moveTarget">
+                <p class="settings-desc">Move your mods to {{ moveTarget }} to link them there.</p>
+                <div class="link-actions">
+                  <button class="action-btn" @click="moveModsTo(moveTarget)">Move mods to {{ linkInfo?.game_drive }}</button>
+                </div>
+              </template>
+              <p class="settings-desc">{{ devModeNote }}</p>
+              <p v-if="tooFullNote" class="settings-desc">{{ tooFullNote }}</p>
+              <div class="link-actions">
+                <button class="action-btn" @click="openDeveloperMode">Open Developer Mode settings</button>
+                <template v-if="devOpened">
+                  <span class="settings-desc">Turned it on?</span>
+                  <button class="action-btn" @click="loadLinkInfo(true)">Check again</button>
+                </template>
+              </div>
+              <p v-if="stillCopying" class="settings-desc">Links still do not work. Make sure the Developer Mode switch is on.</p>
+            </div>
+            <div v-if="relinkNote" class="link-done" :class="{ 'link-warn': relinkFailed }">
+              <p class="settings-desc">{{ relinkNote }}</p>
+              <button v-if="relinkFailed" class="action-btn" @click="relink">Try again</button>
             </div>
           </div>
           
@@ -281,6 +531,34 @@ async function toggleReportPackUse(state: boolean) {
               <input type="text" v-model="pendingLaunchOptions" placeholder="-dx12 -vulkan etc..." class="path-input" />
             </div>
 
+            <div class="field-group">
+              <label>Check for Pack Updates When the Game Starts <Info :size="14" class="info-icon" /></label>
+              <p class="field-desc">
+                Starting Ready or Not from Steam opens the manager first, which offers to update the applied pack before the game loads.
+                This changes the game's launch options in Steam and keeps your own. Turn it off before uninstalling the manager, or Steam cannot start the game.
+              </p>
+              <div class="settings-tabs" style="margin-bottom: 0;">
+                <button class="tab-btn" :class="{ active: launchStatus?.enabled }" :disabled="launchBusy || !launchStatus || !!launchStatus.error" @click="setLaunchCheck(true)">Check on start</button>
+                <button class="tab-btn" :class="{ active: launchStatus && !launchStatus.enabled }" :disabled="launchBusy || !launchStatus || !!launchStatus.error" @click="setLaunchCheck(false)">Don't check</button>
+              </div>
+              <p v-if="launchBusy" class="field-desc launch-status">Changing Steam's launch options...</p>
+              <p v-else-if="launchStatus?.error" class="field-desc launch-status is-error">{{ launchStatus.error }}</p>
+              <p v-else-if="launchStatus?.stale_path" class="field-desc launch-status is-warn">
+                The manager moved since this was set.
+                <button class="link-btn" @click="setLaunchCheck(true)">Fix the path</button>
+              </p>
+              <p v-else-if="launchStatus?.enabled" class="field-desc launch-status is-ok">On for Steam account {{ launchStatus.account }}</p>
+              <p v-else-if="launchStatus?.other_account" class="field-desc launch-status is-warn">
+                Set for Steam account {{ launchStatus.other_account }}, but the game belongs to {{ launchStatus.account }}.
+                <button class="link-btn" @click="setLaunchCheck(true)">Apply to this account</button>
+              </p>
+              <label class="sub-label">When an update is found</label>
+              <div class="settings-tabs" style="margin-bottom: 0;">
+                <button class="tab-btn" :class="{ active: launchChoice === 'ask' }" @click="setLaunchChoice('ask')">Ask</button>
+                <button class="tab-btn" :class="{ active: launchChoice === 'always' }" @click="setLaunchChoice('always')">Always update</button>
+                <button class="tab-btn" :class="{ active: launchChoice === 'never' }" @click="setLaunchChoice('never')">Never ask</button>
+              </div>
+            </div>
             <div class="field-group">
               <label>Game Files <Info :size="14" class="info-icon" /></label>
               <p class="field-desc">
@@ -481,6 +759,87 @@ async function toggleReportPackUse(state: boolean) {
 .secondary-action-btn:hover {
   background: var(--bg-card);
   border-color: var(--text-muted);
+}
+
+.sub-label {
+  color: var(--text-main);
+  font-size: 0.85rem;
+  font-weight: 600;
+  margin: 1rem 0 0.4rem;
+}
+
+.launch-status {
+  margin: 0.6rem 0 0;
+  font-weight: 600;
+}
+
+.launch-status.is-ok {
+  color: #22c55e;
+}
+
+.link-warn,
+.link-done {
+  margin-top: 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+.link-warn .settings-desc,
+.link-done .settings-desc,
+.move-progress .settings-desc {
+  margin: 0;
+}
+.link-warn .settings-desc {
+  color: #facc15;
+}
+.link-done .settings-desc {
+  color: #22c55e;
+}
+.link-done.link-warn .settings-desc {
+  color: #facc15;
+}
+.move-progress {
+  margin-top: 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+.move-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.move-fill {
+  height: 100%;
+  background: var(--accent-primary);
+  transition: width 0.2s;
+}
+.link-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.launch-status.is-warn {
+  color: #facc15;
+}
+
+.launch-status.is-error {
+  color: #fb7185;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #3b82f6;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
 }
 
 .path-picker-row {

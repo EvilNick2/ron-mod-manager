@@ -275,6 +275,11 @@ pub(crate) fn request_cancel(pack_dir: &Path) -> bool {
     }
 }
 
+/// True while any op runs for a pack in mods_dir
+pub(crate) fn any_op_running(mods_dir: &Path) -> bool {
+    running().keys().any(|dir| dir.parent() == Some(mods_dir))
+}
+
 /// The packs in mods_dir with an op of this kind running, by name
 pub(crate) fn running_packs(mods_dir: &Path, kind: OpKind) -> Vec<PackRef> {
     let dirs: Vec<PathBuf> = running()
@@ -328,7 +333,7 @@ fn stage_remote(
     for m in &manifest.mods {
         reset_downloaded_mod(&staged.join(&m.id), m)?;
     }
-    write_staged_manifest(manifest, tie, mod_ids, staged)
+    write_staged_manifest(manifest, tie, mod_ids, None, staged)
 }
 
 const HASH_MISMATCH: &str = "The download did not match its expected hash";
@@ -413,6 +418,57 @@ pub(crate) fn seed_cache(from: &Path, mods_dir: &Path, pack_id: &str, manifest: 
             }
         }
     }
+}
+
+/// A fork's source from its server. A pack the user cannot see says which access the sync needs.
+pub(crate) fn fetch_source(conn: &Conn, pack_id: &str, name: &str) -> Result<RemoteManifest, String> {
+    let manifest = conn.call(conn.server().manifest(pack_id)).map_err(|e| match e.code.as_str() {
+        "pack_gone" | "forbidden" => format!("You need access to {} to sync from it. Ask its uploader for an invite link.", name),
+        _ => e.text(conn.base()),
+    })?;
+    validate(&manifest)?;
+    if manifest.pack_id != pack_id {
+        return Err(format!("The server sent a different pack ({})", manifest.pack_id));
+    }
+    Ok(manifest)
+}
+
+/// Downloads the listed mods of a pack into dest, one folder per mod, set up as an install leaves them.
+/// Files the pack at seed_from already has are reused. Returns the number of files fetched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_mods(
+    conn: &Conn,
+    manifest: &RemoteManifest,
+    ids: &[String],
+    dest: &Path,
+    seed_from: &Path,
+    mods_dir: &Path,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<usize, String> {
+    let mods: Vec<&RemoteMod> = manifest.mods.iter().filter(|m| ids.contains(&m.id)).collect();
+    let cache = cache_dir(mods_dir, &manifest.pack_id);
+    seed_cache(seed_from, mods_dir, &manifest.pack_id, manifest);
+    let fetched = (|| {
+        fs::create_dir_all(dest).map_err(|e| format!("Failed to create staging folder: {}", e))?;
+        let total = mods.iter().map(|m| m.files.len()).sum();
+        let bytes_total = sum_sizes(mods.iter().flat_map(|m| &m.files));
+        let mut fetch = Fetch { conn, manifest, cache: &cache, done: 0, total, bytes_done: 0, bytes_total, throttle: Throttle::new(), cancel, progress };
+        for m in &mods {
+            let mod_dir = dest.join(&m.id);
+            fs::create_dir_all(&mod_dir).map_err(|e| format!("Failed to create {}: {}", mod_dir.display(), e))?;
+            for f in &m.files {
+                fetch.file(f, &mod_dir, dest)?;
+            }
+            reset_downloaded_mod(&mod_dir, m)?;
+        }
+        Ok(fetch.done)
+    })();
+    // A failed download keeps the cache for the next try, as an install does
+    if fetched.as_ref().is_ok() || fetched.as_ref().is_err_and(|e| e == CANCELLED) {
+        drop_cache(&cache);
+    }
+    fetched
 }
 
 // Seconds to wait on a rate limit answer that names no time
@@ -546,7 +602,7 @@ impl Tie {
     }
 }
 
-fn write_staged_manifest(manifest: &RemoteManifest, tie: Tie, mod_ids: Vec<String>, staged: &Path) -> Result<(), String> {
+fn write_staged_manifest(manifest: &RemoteManifest, tie: Tie, mod_ids: Vec<String>, upstream: Option<packs::Upstream>, staged: &Path) -> Result<(), String> {
     let (source, published) = tie.parts();
     let imported_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     packs::write_manifest(
@@ -561,6 +617,7 @@ fn write_staged_manifest(manifest: &RemoteManifest, tie: Tie, mod_ids: Vec<Strin
             installed_hashes: packs::installed_from(manifest),
             published,
             local_hashes: BTreeMap::new(),
+            upstream,
         },
     )
 }
@@ -1118,7 +1175,7 @@ fn load_changelog(pack_dir: &Path, connect: &dyn Fn(&str) -> Conn) -> PackChange
 
 
 // Without a game path nothing can be linked, so a Paks folder that does not exist is enough
-fn paks_or_placeholder(app_handle: &tauri::AppHandle, mods_dir: &Path) -> PathBuf {
+pub(crate) fn paks_or_placeholder(app_handle: &tauri::AppHandle, mods_dir: &Path) -> PathBuf {
     vfs::get_paks_dir(app_handle).unwrap_or_else(|_| mods_dir.join(".no-game-path"))
 }
 
@@ -1355,6 +1412,7 @@ fn assemble(
     moves: &mut Moves,
     manifest: &RemoteManifest,
     tie: Tie,
+    upstream: Option<packs::Upstream>,
     plans: &[(&RemoteMod, Stage)],
     pack_dir: &Path,
     staged: &Path,
@@ -1373,7 +1431,7 @@ fn assemble(
             }
         }
     }
-    write_staged_manifest(manifest, tie, plans.iter().map(|(m, _)| m.id.clone()).collect(), staged)?;
+    write_staged_manifest(manifest, tie, plans.iter().map(|(m, _)| m.id.clone()).collect(), upstream, staged)?;
     carry_changelog(pack_dir, staged)?;
     for (m, stage) in plans {
         let dir = staged.join(&m.id);
@@ -1459,7 +1517,7 @@ pub fn update_pack(
         Some(server) => Tie::Working(server.to_string()),
         None => Tie::Linked(local.source.clone().unwrap_or_default()),
     };
-    if let Err(e) = assemble(&mut moves, manifest, tie, &plans, &pack_dir, &staged, &flags, active) {
+    if let Err(e) = assemble(&mut moves, manifest, tie, local.upstream.clone(), &plans, &pack_dir, &staged, &flags, active) {
         return Err(moves.undo(&staging, e).unwrap_or_else(|stranded| stranded));
     }
 
@@ -1586,6 +1644,7 @@ pub async fn verify_linked_pack(app_handle: tauri::AppHandle, pack_id: String) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::scratch;
     use crate::accounts::{save_session_in, session_in, Conn, MemoryStore, Session};
     use crate::hashing;
     use crate::packs;
@@ -1604,12 +1663,6 @@ mod tests {
     const VIEWER: &str = "viewer";
     const SIGNED_OUT: &str = "Signed out of packs.test. Sign in again in Settings.";
     const UNAVAILABLE: &str = "The pack server is not answering. Its daily limit may be reached, try again after 00:00 UTC.";
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     /// A server with an uploader and a viewer, and a signed in session for it
     struct World {
@@ -1730,7 +1783,7 @@ mod tests {
     fn listing(dir: &Path) -> Vec<String> {
         let mut out: Vec<String> = walkdir::WalkDir::new(dir)
             .into_iter()
-            .map(|e| e.unwrap().path().strip_prefix(dir).unwrap().display().to_string())
+            .map(|e| e.unwrap().path().strip_prefix(dir).unwrap().display().to_string().replace('\\', "/"))
             .filter(|p| !p.starts_with(vfs::DOWNLOAD_CACHE))
             .collect();
         out.sort();
@@ -2188,9 +2241,38 @@ mod tests {
         !fs::read_dir(mods).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".import-"))
     }
 
-    #[cfg(unix)]
-    fn inode(path: &Path) -> u64 {
-        std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap())
+    // Which file on disk a path is, so a test can tell a file was kept rather than written again
+    fn inode(path: &Path) -> (u64, u64) {
+        vfs::file_id(path).unwrap().id
+    }
+
+    #[test]
+    fn download_mods_fetches_only_the_listed_mods_as_installed() {
+        let w = World::new();
+        let manifest = remote_fixture(&w, &base_mods());
+        let mods = scratch("download-mods");
+        let dest = mods.join("into");
+        let fetched = download_mods(&w.conn(), &manifest, &["3311".to_string()], &dest, &mods.join("none"), &mods, &|| false, &mut |_| {}).unwrap();
+        assert_eq!((fetched, w.downloads()), (3, 3));
+        let pak = format!("3311/{}", B_PAK);
+        assert_eq!(listing(&dest), ["", "3311", "3311/addons", "3311/addons/pakchunk9999-Mods_wound_P.pak", "3311/metadata.json", pak.as_str()]);
+        let dir = dest.join("3311");
+        assert!(!vfs::flag_enabled(&dir));
+        let files = hashing::hash_mod_files(&dir, &mut |_| {}).unwrap();
+        let remote = manifest.mods.iter().find(|m| m.id == "3311").unwrap();
+        assert_eq!(hashing::dir_mod_hash(&dir, &files), remote.hash);
+        assert!(!cache_dir(&mods, PACK).exists());
+    }
+
+    #[test]
+    fn fetch_source_names_the_access_a_sync_needs() {
+        let w = World::new();
+        remote_fixture(&w, &base_mods());
+        assert_eq!(fetch_source(&w.conn(), PACK, NAME).unwrap().pack_id, PACK);
+        assert_eq!(
+            fetch_source(&w.conn(), "Other-Pack", "Other").unwrap_err(),
+            "You need access to Other to sync from it. Ask its uploader for an invite link."
+        );
     }
 
     #[test]
@@ -2203,8 +2285,7 @@ mod tests {
         add(&w, &mods, &paks).unwrap();
         let pack_dir = mods.join(PACK);
         let kept = [pack_dir.join("3063").join(A_PAK), pack_dir.join("3311/addons").join(W_PAK)];
-        #[cfg(unix)]
-        let inodes: Vec<u64> = kept.iter().map(|p| inode(p)).collect();
+        let inodes: Vec<(u64, u64)> = kept.iter().map(|p| inode(p)).collect();
         let meta_3063 = fs::read(pack_dir.join("3063/metadata.json")).unwrap();
 
         let (mut next, _) = bumped(&w, &manifest);
@@ -2219,7 +2300,6 @@ mod tests {
         assert_eq!((summary.added, summary.changed), (1, 1));
         assert!(summary.removed_keys.is_empty() && summary.failed_deletes.is_empty());
         assert_eq!((summary.pack.pack_id.as_str(), summary.pack.version.as_deref()), (PACK, Some("1.1")));
-        #[cfg(unix)]
         assert_eq!(kept.iter().map(|p| inode(p)).collect::<Vec<_>>(), inodes);
         assert_eq!(fs::read(pack_dir.join("3063/metadata.json")).unwrap(), meta_3063);
         assert_eq!(fs::read(pack_dir.join("3311").join(B_PAK)).unwrap(), b"blood-v2");
@@ -2773,7 +2853,7 @@ mod tests {
         assert_eq!(w.downloads(), downloads);
         assert!(no_staging(&mods));
         let mut after = listing(&mods);
-        after.retain(|p| *p != Path::new(ID).join(packs::CHANGELOG_FILE).display().to_string());
+        after.retain(|p| *p != format!("{}/{}", ID, packs::CHANGELOG_FILE));
         assert_eq!(after, before);
     }
 

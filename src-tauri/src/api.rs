@@ -192,29 +192,6 @@ pub fn open_game_path(app_handle: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn launch_game(app_handle: tauri::AppHandle) -> Result<(), String> {
-    let config = crate::config::load_config(app_handle.clone()).map_err(|e| e.to_string())?;
-    let app_id = config.game_app_id.unwrap_or(1144200);
-    
-    let launch_url = if let Some(opts) = config.launch_options {
-        if opts.trim().is_empty() {
-            format!("steam://run/{}", app_id)
-        } else {
-            format!("steam://run/{}//{}", app_id, opts.trim())
-        }
-    } else {
-        format!("steam://run/{}", app_id)
-    };
-    
-    println!("[LAUNCH] Initiating game start for AppID: {} with URL: {}", app_id, launch_url);
-    
-    app_handle.opener().open_url(launch_url, None::<&str>)
-        .map_err(|e| format!("Failed to launch game: {}", e))?;
-    crate::usage::report_launch(&app_handle);
-    Ok(())
-}
-
-#[tauri::command]
 pub async fn fetch_trending_mods(game_domain: String) -> Result<Value, String> {
     let api_key = crate::config::get_api_key()?.ok_or("No API key found. Please log in first.")?;
 

@@ -41,6 +41,8 @@ keyring = "2"
 sevenz-rust2 = { version = "0.24.1", default-features = false, features = ["util", "bzip2", "ppmd"] }
 vorbis_rs = "0.5.6"
 hound = "3.5.1"
+interprocess = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

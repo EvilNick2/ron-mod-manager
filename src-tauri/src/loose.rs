@@ -131,7 +131,7 @@ pub(crate) fn convert_wavs(mod_dir: &Path, progress: &mut dyn FnMut(usize, usize
         for (done, (wav, result)) in rx.iter().enumerate() {
             if let Err(e) = result {
                 eprintln!("[LOOSE] {}", e);
-                failed.push(wav.strip_prefix(mod_dir).unwrap_or(wav).to_string_lossy().to_string());
+                failed.push(wav.strip_prefix(mod_dir).unwrap_or(wav).to_string_lossy().replace('\\', "/"));
             }
             progress(done + 1, total);
         }
@@ -294,6 +294,12 @@ fn plain_rename(from: &Path, to: &Path) -> std::io::Result<()> {
 struct DeployedLink {
     path: PathBuf,
     size: u64,
+    /// The mod file placed there. None in records from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    src: Option<PathBuf>,
+    /// The placed file's identity on disk, once placed. None for a symlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<(u64, u64)>,
 }
 
 const RECORDS: &str = ".deployed";
@@ -471,9 +477,12 @@ pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path
             }
         }
     }
-    let record = Deployed {
+    let mut record = Deployed {
         key: key.to_string(),
-        links: plan.iter().map(|(src, dst)| DeployedLink { path: dst.clone(), size: fs::metadata(src).map(|m| m.len()).unwrap_or(0) }).collect(),
+        links: plan
+            .iter()
+            .map(|(src, dst)| DeployedLink { path: dst.clone(), size: fs::metadata(src).map(|m| m.len()).unwrap_or(0), src: Some(src.clone()), id: None })
+            .collect(),
         dirs: dirs.clone(),
         replaced,
     };
@@ -498,20 +507,53 @@ pub(crate) fn deploy(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path
         let _ = undeploy(mods_dir, key);
         return Err(e);
     }
+    // Lets a later check know a hard link or copy as ours even once the mod file is gone
+    for link in &mut record.links {
+        link.id = crate::vfs::file_id(&link.path).map(|f| f.id);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&record) {
+        let _ = fs::write(&path, text);
+    }
     Ok(plan.len())
 }
 
-// A path is removed only while it still is the link this manager made
-#[cfg(unix)]
+// A path is removed only while it still is the link this manager made. Only Windows places hard links and copies.
 fn is_ours(link: &DeployedLink, mods_dir: &Path) -> bool {
-    link.path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
-        && fs::read_link(&link.path).is_ok_and(|t| t.starts_with(mods_dir))
+    match fs::symlink_metadata(&link.path) {
+        Ok(m) if m.file_type().is_symlink() => fs::read_link(&link.path).is_ok_and(|t| t.starts_with(mods_dir)),
+        Ok(m) if cfg!(windows) && m.is_file() => placed_file_is_ours(link, m.len()),
+        _ => false,
+    }
 }
 
-// A hard link or copy cannot be told from a game file, its size is the best check
-#[cfg(windows)]
-fn is_ours(link: &DeployedLink, _mods_dir: &Path) -> bool {
-    fs::symlink_metadata(&link.path).is_ok_and(|m| m.is_file() && m.len() == link.size)
+// A hard link or copy is ours by the identity recorded when it was placed, else by being a hard link of the
+// mod file or a copy with its bytes, since a game file of the same size is not ours. Records from before
+// the mod file was kept fall back to the size.
+fn placed_file_is_ours(link: &DeployedLink, len: u64) -> bool {
+    let now = crate::vfs::file_id(&link.path).map(|f| f.id);
+    if now.is_some() && now == link.id && len == link.size {
+        return true;
+    }
+    let Some(src) = &link.src else { return link.id.is_none() && len == link.size };
+    if now.is_some() && now == crate::vfs::file_id(src).map(|f| f.id) {
+        return true;
+    }
+    len == link.size && same_bytes(&link.path, src)
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else { return false };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let Ok(n) = fa.read(&mut ba) else { return false };
+        if n == 0 {
+            return fb.read(&mut bb).is_ok_and(|m| m == 0);
+        }
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
+    }
 }
 
 /// Also finishes or rolls back a deploy a crash cut short, since each step leaves a state this reads:
@@ -563,6 +605,16 @@ pub(crate) fn undeploy(mods_dir: &Path, key: &str) -> Result<usize, String> {
         Some(record) => undeploy_record(mods_dir, &path, &record),
         None => Ok(0),
     }
+}
+
+/// The (mod file, game path) pairs of the key's deploy that are still in place as placed
+pub(crate) fn placed_pairs(mods_dir: &Path, paks_dir: &Path, key: &str, mod_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let Some(record) = read_record(&record_path(mods_dir, key)) else { return Vec::new() };
+    let Some(game_root) = game_root_for(paks_dir) else { return Vec::new() };
+    let Ok(plan) = planned(mod_dir, &game_root, &mod_rules(mod_dir)) else { return Vec::new() };
+    plan.into_iter()
+        .filter(|(_, dst)| record.links.iter().any(|l| &l.path == dst && is_ours(l, mods_dir)))
+        .collect()
 }
 
 pub(crate) fn is_deployed(mods_dir: &Path, key: &str) -> bool {
@@ -834,6 +886,80 @@ pub(crate) fn save_rules(mods_dir: &Path, paks_dir: &Path, key: &str, rules: &[D
     Ok(())
 }
 
+/// The game relative paths the rules place, lowercased with forward slashes since Windows ignores case.
+/// Rules that cannot be placed give nothing.
+pub(crate) fn game_paths(mod_dir: &Path, rules: &[DeployRule]) -> std::collections::BTreeSet<String> {
+    planned(mod_dir, Path::new(""), rules)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, dst)| dst.to_string_lossy().replace('\\', "/").to_lowercase())
+        .collect()
+}
+
+/// Another mod that places some of the same game files
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Clash {
+    pub name: String,
+    pub files: usize,
+}
+
+/// Each of `others`, as (name, folder), that places any of `mine`, with how many
+pub(crate) fn clashes<'a>(mine: &std::collections::BTreeSet<String>, others: impl IntoIterator<Item = (String, &'a Path)>) -> Vec<Clash> {
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    others
+        .into_iter()
+        .filter_map(|(name, dir)| {
+            let rules = mod_rules(dir);
+            let files = if rules.is_empty() { 0 } else { game_paths(dir, &rules).intersection(mine).count() };
+            (files > 0).then_some(Clash { name, files })
+        })
+        .collect()
+}
+
+/// The mods that can be on with this one: the rest of its pack, or the other loose mods
+fn peers(mods_dir: &Path, key: &str) -> Vec<String> {
+    match crate::packs::parse_key(key) {
+        Ok(crate::packs::KeyKind::Pack { pack_id, .. }) => crate::packs::read_manifest(&mods_dir.join(&pack_id))
+            .map(|m| m.mod_ids.iter().map(|id| format!("{}/{}", pack_id, id)).collect())
+            .unwrap_or_default(),
+        Ok(crate::packs::KeyKind::Loose(_)) => fs::read_dir(mods_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| matches!(crate::packs::parse_key(n), Ok(crate::packs::KeyKind::Loose(_))))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+    .into_iter()
+    .filter(|k| k != key)
+    .collect()
+}
+
+pub(crate) fn clashes_for(mods_dir: &Path, key: &str, rules: &[DeployRule]) -> Result<Vec<Clash>, String> {
+    let mine = game_paths(&crate::packs::resolve_key(mods_dir, key)?, rules);
+    let dirs: Vec<(String, PathBuf)> = peers(mods_dir, key)
+        .into_iter()
+        .filter_map(|k| Some((mod_name(mods_dir, &k), crate::packs::resolve_key(mods_dir, &k).ok()?)))
+        .collect();
+    Ok(clashes(&mine, dirs.iter().map(|(n, d)| (n.clone(), d.as_path()))))
+}
+
+/// Mods that place some of the same game files as this one, by `rules` or else its saved rules
+#[tauri::command]
+pub fn deploy_clashes(app_handle: tauri::AppHandle, key: String, rules: Option<Vec<DeployRule>>) -> Result<Vec<Clash>, String> {
+    let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
+    let rules = match rules {
+        Some(r) => r,
+        None => mod_rules(&crate::packs::resolve_key(&mods_dir, &key)?),
+    };
+    clashes_for(&mods_dir, &key, &rules)
+}
+
 #[tauri::command]
 pub async fn set_deploy_rules(app_handle: tauri::AppHandle, key: String, rules: Vec<DeployRule>) -> Result<(), String> {
     let mods_dir = crate::vfs::get_mods_dir(&app_handle)?;
@@ -844,12 +970,7 @@ pub async fn set_deploy_rules(app_handle: tauri::AppHandle, key: String, rules: 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::testutil::scratch;
 
     fn put(root: &Path, rel: &str, body: &[u8]) {
         let path = root.join(rel);
@@ -1069,6 +1190,41 @@ mod tests {
     }
 
     #[test]
+    fn a_placed_file_is_ours_by_identity_or_bytes_and_a_game_file_of_its_size_is_not() {
+        let dir = scratch("ours");
+        let src = dir.join("mod.bk2");
+        fs::write(&src, b"mod movie").unwrap();
+        let link = |path: &Path, src: Option<&Path>, id: Option<(u64, u64)>| DeployedLink {
+            path: path.to_path_buf(),
+            size: 9,
+            src: src.map(Path::to_path_buf),
+            id,
+        };
+
+        let game = dir.join("game.bk2");
+        fs::write(&game, b"game file").unwrap();
+        assert!(!placed_file_is_ours(&link(&game, Some(&src), None), 9));
+
+        let copy = dir.join("copy.bk2");
+        fs::copy(&src, &copy).unwrap();
+        assert!(placed_file_is_ours(&link(&copy, Some(&src), None), 9));
+
+        let hard = dir.join("hard.bk2");
+        fs::hard_link(&src, &hard).unwrap();
+        assert!(placed_file_is_ours(&link(&hard, Some(&src), None), 9));
+
+        // The recorded identity holds once the mod file is gone
+        let id = crate::vfs::file_id(&copy).map(|f| f.id);
+        fs::remove_file(&hard).unwrap();
+        fs::remove_file(&src).unwrap();
+        assert!(placed_file_is_ours(&link(&copy, Some(&src), id), 9));
+        assert!(!placed_file_is_ours(&link(&game, Some(&src), id), 9));
+
+        // Records from before the mod file was kept go by size
+        assert!(placed_file_is_ours(&link(&game, None, None), 9));
+    }
+
+    #[test]
     fn a_folder_in_the_way_is_refused() {
         let (mods, game, paks) = setup("replace-dir");
         let dir = movie_mod(&mods);
@@ -1210,6 +1366,23 @@ mod tests {
         assert!(save_rules(&mods, &paks, "183", &[rule("Nope", "ReadyOrNot/Content/X")]).is_err());
         assert!(save_rules(&mods, &paks, "183", &[rule("AUSSIE/SWATJudge", "../x")]).is_err());
         let _ = other;
+    }
+
+    #[test]
+    fn clashes_name_mods_of_the_same_group_that_place_the_same_files() {
+        let (mods, _game, _paks) = setup("clashes");
+        judge(&mods, "183", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        judge(&mods, "184", "readyornot/content/vo_mod/swatjudge");
+        judge(&mods, "185", "ReadyOrNot/Content/VO_MOD/SWATAlpha");
+        judge(&mods, "P/186", "ReadyOrNot/Content/VO_MOD/SWATJudge");
+        crate::packs::write_manifest(&mods.join("P"), &crate::packs::PackManifest {
+            pack_id: "P".into(), name: "P".into(), mod_ids: vec!["186".into()], ..Default::default() }).unwrap();
+        let saved = mod_rules(&mods.join("183"));
+        assert_eq!(clashes_for(&mods, "183", &saved).unwrap(), [Clash { name: "Judge 184".into(), files: 2 }]);
+        let moved = [rule("AUSSIE/SWATJudge", "ReadyOrNot/Content/VO_MOD/SWATAlpha")];
+        assert_eq!(clashes_for(&mods, "183", &moved).unwrap(), [Clash { name: "Judge 185".into(), files: 2 }]);
+        assert!(clashes_for(&mods, "P/186", &mod_rules(&mods.join("P/186"))).unwrap().is_empty());
+        assert!(clashes_for(&mods, "183", &[]).unwrap().is_empty());
     }
 
     #[test]

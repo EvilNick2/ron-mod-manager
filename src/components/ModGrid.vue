@@ -4,7 +4,7 @@ import { sectionMods, LOOSE_ID, type Section } from "../modSections";
 import { fileLabel, fileMissing, missingFileNote, needsSetup, placesNothing } from "../modFiles";
 import {
   applyPack, refreshMods as rescanMods, publishPack, copyInviteLink, progressLine, checkPackUpdates, updatePack,
-  updateStatusLine, isLinked, canPublish, allowProgramFiles
+  updateStatusLine, isLinked, canPublish, allowProgramFiles, forkSyncLine, changeCount, openForkSync
 } from "../packActions";
 import { showAlert, showConfirm } from "../dialogs";
 import { invoke } from "@tauri-apps/api/core";
@@ -469,9 +469,16 @@ async function refreshModsFromButton() {
           <template v-if="packOf(section) && store.packUpdates[section.id]">
             <span v-if="updateStatusLine(store.packUpdates[section.id])" class="section-update-tag">{{ updateStatusLine(store.packUpdates[section.id]) }}</span>
           </template>
+          <span v-if="packOf(section) && store.forkSync[section.id]?.changes" class="section-update-tag">{{ forkSyncLine(store.forkSync[section.id]) }}, {{ changeCount(store.forkSync[section.id].changes) }}</span>
           <span v-if="store.packProgress[section.id]" class="section-progress">{{ progressLine(store.packProgress[section.id]) }}</span>
           <div class="section-actions">
             <template v-if="packOf(section)">
+              <button
+                v-if="store.forkSync[section.id]?.changes"
+                class="section-btn sync-btn"
+                @click="openForkSync(packOf(section)!)"
+                :disabled="!!store.inFlight[section.id]"
+              >Sync from source</button>
               <button
                 v-if="canPublish() && packOf(section)!.source?.kind !== 'server'"
                 class="section-btn"
@@ -766,6 +773,17 @@ async function refreshModsFromButton() {
 .section-btn:hover:not(:disabled) {
   border-color: var(--accent-primary);
   color: var(--accent-primary);
+}
+
+.section-btn.sync-btn {
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #3b82f6;
+}
+
+.section-btn.sync-btn:hover:not(:disabled) {
+  border-color: #3b82f6;
+  color: #3b82f6;
+  background: rgba(59, 130, 246, 0.12);
 }
 
 .enabled-in {

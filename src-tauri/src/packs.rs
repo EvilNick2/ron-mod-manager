@@ -31,6 +31,17 @@ pub struct PackSource {
     pub uploader: Option<String>,
 }
 
+/// The pack a fork was made from, as it was at fork time
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Upstream {
+    pub pack_id: String,
+    /// None when the source was a local pack
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PackSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct InstalledMod {
     pub hash: String,
@@ -69,6 +80,8 @@ pub struct PackManifest {
     // Keyed "<mod id>/<relative path>". Only valid for files on this machine, never carried over
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub local_hashes: BTreeMap<String, CachedHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<Upstream>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -312,12 +325,7 @@ pub fn pack_identity(preset: &serde_json::Value) -> PackRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::testutil::scratch;
 
     #[test]
     fn resolve_key_joins_key_text_and_rejects_bad_keys() {
@@ -400,6 +408,15 @@ mod tests {
         assert_eq!(read_manifest(&m).unwrap().mod_ids, ["1", "2"]);
         let names: Vec<_> = fs::read_dir(&m).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         assert_eq!(names, ["pack.json"]);
+    }
+
+    #[test]
+    fn manifest_without_upstream_still_parses() {
+        let m = scratch("no-upstream");
+        fs::write(m.join("pack.json"), br#"{"pack_id": "CS", "name": "CS", "version": null, "mod_ids": [], "imported_at": 0}"#).unwrap();
+        assert!(read_manifest(&m).unwrap().upstream.is_none());
+        write_manifest(&m, &read_manifest(&m).unwrap()).unwrap();
+        assert!(!fs::read_to_string(m.join("pack.json")).unwrap().contains("upstream"));
     }
 
     fn put_pack(mods: &Path, id: &str, name: &str, edit: impl FnOnce(&mut PackManifest)) {

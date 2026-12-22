@@ -248,7 +248,7 @@ fn local_states(local: &[LocalMod]) -> BTreeMap<String, ModState> {
         .collect()
 }
 
-fn remote_states(manifest: &RemoteManifest) -> BTreeMap<String, ModState> {
+pub(crate) fn remote_states(manifest: &RemoteManifest) -> BTreeMap<String, ModState> {
     manifest
         .mods
         .iter()
@@ -599,7 +599,10 @@ fn run_publish(
     mark_published(pack_dir, &base, &ready)?;
     let mut log = packs::read_changelog(pack_dir);
     log.entries.insert(0, VersionEntry { version: version.to_string(), published_at, notes, publisher: None });
-    log.base = None;
+    // A fork keeps its base, which its next sync compares against
+    if manifest.upstream.is_none() {
+        log.base = None;
+    }
     if let Err(e) = packs::write_changelog(pack_dir, &log) {
         eprintln!("[PUBLISH] Could not save the changelog for {}: {}", pack_id, e);
     }
@@ -715,6 +718,7 @@ pub async fn publish_pack_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::scratch;
     use crate::accounts::{save_session_in, MemoryStore, Session};
     use crate::packs::{BaseSnapshot, Changelog, PackSource};
     use crate::server::fake::{FakeServer, BASE};
@@ -732,12 +736,6 @@ mod tests {
     const TAKEN: &str = "Someone else already has a pack with this id on the server. Rename the pack, or ask its creator to add you as an editor.";
 
     type ModSpec<'a> = (&'a str, Vec<(&'a str, String)>);
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ron-test-{}-{}", name, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn put_mod(pack_dir: &Path, id: &str, files: &[(&str, String)]) {
         for (path, body) in files {
@@ -1290,6 +1288,18 @@ mod tests {
     }
 
     #[test]
+    fn publish_keeps_the_base_of_a_fork_with_a_source() {
+        let pack_dir = pack_fixture("fork-base", &base_mods());
+        let log = fork_changelog(&pack_dir);
+        packs::write_changelog(&pack_dir, &log).unwrap();
+        let mut man = packs::read_manifest(&pack_dir).unwrap();
+        man.upstream = Some(packs::Upstream { pack_id: "Origin".into(), ..Default::default() });
+        packs::write_manifest(&pack_dir, &man).unwrap();
+        publish(&World::new(), &pack_dir, "2.1.0").unwrap();
+        assert_eq!(packs::read_changelog(&pack_dir).base, log.base);
+    }
+
+    #[test]
     fn old_server_without_published_at_uses_the_local_clock() {
         let pack_dir = pack_fixture("local-clock", &base_mods());
         let w = World::new();
@@ -1756,6 +1766,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows cannot create these names to test with")]
     fn names_windows_cannot_store_are_refused() {
         let refused = |name: &str, path: &str| {
             let pack_dir = pack_fixture(name, &base_mods());
@@ -1774,6 +1785,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "a case-insensitive disk cannot hold both names")]
     fn case_only_duplicates_are_refused() {
         let pack_dir = pack_fixture("win-case", &base_mods());
         put_mod(&pack_dir, "3063", &[("Foo.pak", "a".to_string()), ("foo.pak", "b".to_string())]);
